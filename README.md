@@ -1,5 +1,6 @@
 # ReedBrowser
 
+[![Fedora 45 build](https://github.com/Reedman27/reedbrowser/actions/workflows/fedora-build.yml/badge.svg)](https://github.com/Reedman27/reedbrowser/actions/workflows/fedora-build.yml)
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0--only-blue.svg)](LICENSE)
 [![Version](https://img.shields.io/badge/version-0.7.0-8A63D2)](packaging/reedbrowser.spec)
 [![GTK 4](https://img.shields.io/badge/GTK-4.14%2B-4A86CF?logo=gtk&logoColor=white)](https://gtk.org)
