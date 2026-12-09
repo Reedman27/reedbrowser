@@ -213,6 +213,8 @@ struct MsgCtx {
     bool page = false;  // popup / options page (privileged like the background, but can message it)
     std::string frame;  // extension page inside a tab: key of its frame in the web-process module (webprocess/)
     int frame_tab = -1; // ... and the tab it is in (sender.tab)
+    MsgCtx(ExtensionManager::Impl *m, Ext *e, int tab, WebKitWebView *v, bool is_page = false)
+        : mgr(m), ext(e), tab_id(tab), view(v), page(is_page) {}
 };
 
 struct PortEnd { WebKitWebView *view = nullptr; std::string world; };
@@ -541,7 +543,7 @@ static bool download_https_file(const std::string &url, const std::string &desti
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
     curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "https");
     curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "https");
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "ReedBrowser/0.6.0 (Firefox Add-ons installer)");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "ReedBrowser/" REEDBROWSER_EXT_VERSION " (Firefox Add-ons installer)");
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 120L);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_to_file);
@@ -592,7 +594,7 @@ static bool download_amo_xpi(const std::string &input, const std::string &destin
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
     curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "https");
     curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "https");
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "ReedBrowser/0.6.0 (Firefox Add-ons installer)");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "ReedBrowser/" REEDBROWSER_EXT_VERSION " (Firefox Add-ons installer)");
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 90L);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_to_string);

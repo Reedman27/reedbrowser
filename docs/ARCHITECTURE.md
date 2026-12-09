@@ -1,4 +1,4 @@
-# ReedBrowser 0.4.0 architecture
+# ReedBrowser architecture
 
 ## Process and rendering model
 
@@ -14,6 +14,16 @@ ReedBrowser GTK4 application
 
 Private tabs: WebKitWebViews ── shared ephemeral WebKitNetworkSession (destroyed when last private tab closes)
 ```
+
+Every web-content process also loads `libreed-webprocess.so` (`src/webprocess/`, installed under
+`<libdir>/reedbrowser/web-process-extensions`). It does two things the UI-process API cannot:
+
+- **Blocking webRequest.** `WebKitWebPage::send-request` sees every request before it is sent. Requests that
+  match a blocking listener's URL filter are sent over a Unix socket (`$XDG_RUNTIME_DIR/reedbrowser-<pid>/`,
+  0700, added to the bubblewrap sandbox) to the UI process, which runs the extensions' listeners and answers
+  cancel / redirect / new headers. Filter patterns are pushed to all web processes when they change.
+- **Frame bridge.** Extension pages inside a tab (`moz-extension://` iframes, or a tab showing one) get a
+  `__reedFrameSend` function; calls and replies travel as `WebKitUserMessage`s between the page and its view.
 
 The application deliberately does not try to force all tabs into one renderer. Modern WebKitGTK 6.0 uses `WebKitNetworkSession` instead of the old WebKitWebContext/WebsiteDataManager networking setup. Multiple views can use the same session. WebKit's process model and cross-site process swaps remain in control.
 

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 ReedBrowser contributors
-// ReedBrowser 0.6.0: native GTK4 + WebKitGTK 6.0 browser.
+// ReedBrowser 0.7.0: native GTK4 + WebKitGTK 6.0 browser.
 // WebKit owns rendering, GPU compositing, networking and renderer isolation.
 
 #include <gtk/gtk.h>
@@ -31,7 +31,7 @@
 #include "urlutil.hpp"
 
 #ifndef REEDBROWSER_VERSION
-#define REEDBROWSER_VERSION "0.6.0"
+#define REEDBROWSER_VERSION "0.7.0"
 #endif
 
 namespace {
@@ -1356,6 +1356,9 @@ static GtkWidget *settings_section(const char *title, const char *description, G
 struct RecommendedAddon { const char *gecko_id, *amo_slug, *name, *blurb; };
 static const RecommendedAddon kRecommendedAddons[] = {
     {"uBlock0@raymondhill.net", "ublock-origin", "uBlock Origin", "Blocks ads, trackers and malware sites. Full blocking engine, not the Lite version."},
+    {"78272b6fa58f4a1abaac99321d503a20@proton.me", "proton-pass", "Proton Pass", "End-to-end encrypted password manager with email aliases."},
+    {"{446900e4-71c2-419f-a6a7-df9c091e268b}", "bitwarden-password-manager", "Bitwarden", "Open-source password manager."},
+    {"addon@darkreader.org", "darkreader", "Dark Reader", "Dark mode for every website."},
 };
 static void add_recommended_addons(Browser *b, GtkWidget *parent) {
     GtkWidget *sec = settings_section("Recommended add-ons", "Tested in ReedBrowser. Installed from addons.mozilla.org.", parent);

@@ -1,3 +1,43 @@
+# 0.7.0 audit
+
+Done while porting uBlock Origin, Proton Pass, Bitwarden and Dark Reader. Each bug was reproduced first, then
+fixed and re-checked in the running browser (Xvfb) or by a ctest.
+
+## Bugs fixed
+
+| # | Area | Bug | Fix |
+|---|------|-----|-----|
+| 1 | Filter lists | A cosmetic rule whose only domains were entities or regexes (`uploadrar.*##.fs-5, p, ul, li`) lost its domains and became **generic**: every `<p>`, `<ul>` and `<li>` on every site was hidden. Pages looked blank. | Such rules are dropped; the same for network `$domain=`. `abp-parser` ctest. |
+| 2 | Filter lists | `$generichide` was treated as `$elemhide`, so sites with it also lost their own hiding rules (EasyList has a whole section of these). | Separate sets; `$generichide` only exempts generic rules. |
+| 3 | Filter lists | `@@://127.0.0.1$generichide` (and the `://localhost:` forms EasyList uses) were ignored. | `host_of_anchor` understands `://host` and `\|scheme://host`. |
+| 4 | Filter lists | Old compiled lists were never deleted: `webkit_user_content_filter_store_remove` was called with a NULL callback, which WebKit rejects. ~40 MB left behind per list update. | Pass a callback. |
+| 5 | Filter lists | On start-up the first page could load before the compiled lists were attached, so it was shown unfiltered. | Main-frame loads wait for the lists (at most 4 s), as in Epiphany. |
+| 6 | Frame bridge | A `WebKitFrame` outlives navigations: an extension iframe navigated to a website kept its key, so extension events would have been evaluated **in the website's JS context**. | Keys are dropped when the frame's window object is cleared, and every push re-checks that the document is still on the same extension origin. |
+| 7 | Extensions | `runtime.sendMessage` queued during background start-up kept a raw pointer to the sender's context, which is freed if the tab closes first. | The sender is serialised when the message is queued. |
+| 8 | Extensions | Always-present stubs for unimplemented namespaces defeated feature detection: Dark Reader's popup hung on `fontSettings`. | Namespaces exist only when the manifest asks for them; Chrome-only ones never. |
+| 9 | Extensions | Extension pages reported WebKit's Safari UA, so Bitwarden took its Safari-app path and its popup never loaded. | Extension pages report a Firefox UA, as in Firefox. |
+| 10 | Extensions | `MessageSender.origin` missing; Bitwarden ignores senders without it. | Added. |
+| 11 | Extensions | `storage.<area>.onChanged`, `extension.isAllowedFileSchemeAccess`, `windows.onFocusChanged` missing (Bitwarden, Dark Reader). | Added. |
+| 12 | Extensions | `executeScript` into a world without the content-script API (about:blank, pages loaded before the extension) failed with `chrome is not defined`. | The API is added on demand. |
+| 13 | Diagnostics | Logged errors had no message (WebKit's `Error#stack` has frames only) and object rejections printed `[object Object]`. | Message added; objects printed as JSON. |
+| 14 | Packaging | The RPM `%files` omitted files `%cmake_install` installs (desktop file, docs), which fails `rpmbuild`; the new web-process module was not packaged. | `%files` and BuildRequires fixed. Not built with rpmbuild here (no rpm tools in the container). |
+
+uBlock Origin itself behaves correctly on `127.0.0.1`: EasyList turns generic hiding off for local addresses,
+which first looked like a cosmetic-filtering bug.
+
+## Pull requests and branches
+
+No pull requests exist. `claude/modest-galileo-rxa7a1` has nothing that `main` lacks; `main` had one newer
+commit (a README restyle), merged into this branch with this branch's README kept and its Fedora CI badge added.
+
+## Known limitations
+
+- `web_accessible_resources` is not enforced (random per-install UUIDs limit fingerprinting).
+- A compromised web process could forge frame-bridge calls for an extension's pages; the bridge trusts the
+  web-process module the same way content-script isolation trusts WebKit's script worlds.
+- `filterResponseData`, native messaging, `onAuthRequired`, `runtime.onMessageExternal` delivery.
+- Login, vault and autofill in Proton Pass and Bitwarden are untested (no accounts).
+
 # 0.6.0 audit
 
 A pass over the whole tree before adding features. Each item was reproduced first, then fixed and re-checked.
@@ -26,5 +66,5 @@ The repository had no open or closed pull requests and no branches besides `main
 
 ## Known limitations (not bugs)
 
-- Blocking `webRequest` is impossible without a WebKit web-process extension.
+- Blocking `webRequest` is impossible without a WebKit web-process extension (done in 0.7.0).
 - `sessions`, `idle`, `tabs.discard/hide` are stubs.

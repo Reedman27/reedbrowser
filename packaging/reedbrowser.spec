@@ -1,5 +1,5 @@
 Name:           reedbrowser
-Version:        0.6.0
+Version:        0.7.0
 Release:        1%{?dist}
 Summary:        A fast, quiet WebKitGTK browser
 License:        AGPL-3.0-only
@@ -10,6 +10,8 @@ BuildRequires:  cmake >= 3.20
 BuildRequires:  pkgconf-pkg-config
 BuildRequires:  pkgconfig(gtk4)
 BuildRequires:  pkgconfig(webkitgtk-6.0)
+BuildRequires:  pkgconfig(webkitgtk-web-process-extension-6.0)
+BuildRequires:  pkgconfig(libsoup-3.0)
 BuildRequires:  sqlite-devel
 BuildRequires:  pkgconfig(json-glib-1.0)
 BuildRequires:  pkgconfig(libarchive)
@@ -33,10 +35,24 @@ private tabs. WebKit handles rendering, GPU compositing and process isolation.
 
 %files
 %license LICENSE
-%doc README.md
+%{_docdir}/reedbrowser/
 %{_bindir}/reedbrowser
+# web-process module: blocking webRequest (uBlock Origin) and extension iframes
+%dir %{_libdir}/reedbrowser
+%{_libdir}/reedbrowser/web-process-extensions/
+%{_datadir}/applications/reedbrowser.desktop
 
 %changelog
+* Wed Dec 09 2026 ReedBrowser contributors - 0.7.0-1
+- Blocking webRequest through a WebKit web-process module: full uBlock
+  Origin (MV2) blocks, with primed listeners on start-up
+- Bitwarden, Dark Reader and Proton Pass start and their popups work;
+  extension iframes inside websites get the extension API
+- Filter lists: entity-domain rules no longer hide content on every site,
+  $generichide handled correctly, first page waits for the lists, old
+  compiled lists are deleted
+- Package the web-process module and the desktop file
+
 * Wed Dec 09 2026 ReedBrowser contributors - 0.6.0-1
 - Fix WebExtension host-permission matching (was always denied on WebKitGTK 2.52)
 - Add permissions.request, commands, notifications, downloads, bookmarks,

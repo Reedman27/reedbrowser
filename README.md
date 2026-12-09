@@ -1,7 +1,7 @@
 # ReedBrowser
 
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0--only-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-0.6.0-8A63D2)](packaging/reedbrowser.spec)
+[![Version](https://img.shields.io/badge/version-0.7.0-8A63D2)](packaging/reedbrowser.spec)
 [![GTK 4](https://img.shields.io/badge/GTK-4.14%2B-4A86CF?logo=gtk&logoColor=white)](https://gtk.org)
 [![WebKitGTK 6.0](https://img.shields.io/badge/WebKitGTK-6.0-1F6FEB)](https://webkitgtk.org)
 [![Platform: Linux](https://img.shields.io/badge/platform-Linux-FCC624?logo=linux&logoColor=black)](docs/FEDORA-45.md)
@@ -52,7 +52,8 @@ codebase with no Chromium and no Gecko.
 ### Firefox add-ons
 - **Install from AMO** with the real *Add to Firefox* button, a fallback *Install in ReedBrowser* button, or the command line.
 - Background pages **and MV3 service workers**, content scripts, popups, options pages, toolbar buttons with badges, context menus and **keyboard commands**.
-- `declarativeNetRequest`, so **uBlock Origin Lite** blocks ads properly.
+- **The real uBlock Origin blocks ads**: blocking `webRequest` runs through a WebKit web-process module. `declarativeNetRequest` works too (uBlock Origin Lite).
+- **Password managers and more**: Proton Pass, Bitwarden and Dark Reader start and their popups work, and extension iframes inside websites (inline autofill menus) get the full API.
 - Permissions are **enforced**, and optional permissions go through a consent prompt, as in Firefox.
 
 ### Your data
@@ -80,21 +81,24 @@ native bridge in `src/extensions.cpp` plus a `browser.*` / `chrome.*` shim in
 | `commands` (shortcuts, `_execute_action`, update/reset) | ✅ |
 | `notifications`, `downloads`, `bookmarks`, `history`, `search` | ✅ |
 | `cookies`, `webNavigation` | ✅ top frame |
-| `webRequest` | ⚠️ observe only, cannot block |
+| Extension pages in iframes, `world: "MAIN"` scripts | ✅ |
+| `webRequest` incl. `webRequestBlocking` | ✅ cancel, redirect, request headers ([how](docs/EXTENSIONS.md#blocking-webrequest)) |
 | `sessions`, `idle` | ⚠️ stubs |
 | Native messaging, `filterResponseData`, `dns` | ❌ |
 
 ```bash
-reedbrowser --install-extension https://addons.mozilla.org/firefox/addon/ublock-origin-lite/
+reedbrowser --install-extension https://addons.mozilla.org/firefox/addon/ublock-origin/
 reedbrowser --install-extension /path/to/addon.xpi
 reedbrowser --list-extensions
 reedbrowser --remove-extension <id-or-name>
 ```
 
-The one big gap compared with Firefox is **blocking `webRequest`**. WebKitGTK
-has no synchronous request hook, so the classic uBlock Origin (MV2) installs
-but cannot block. Use **uBlock Origin Lite** or the built-in blocker. Full
-details: **[docs/EXTENSIONS.md](docs/EXTENSIONS.md)**.
+**Tested with real add-ons from AMO:** uBlock Origin (network blocking,
+cosmetic filtering, cold start), Proton Pass, Bitwarden and Dark Reader. Logging
+in to the password managers was not tested (no accounts), and
+`filterResponseData`, native messaging and `web_accessible_resources`
+enforcement are still missing. Want to hack on uBO itself? `tools/ublock/build.sh`
+builds it from source. Full details: **[docs/EXTENSIONS.md](docs/EXTENSIONS.md)**.
 
 ---
 
@@ -137,7 +141,7 @@ mkdir -p ~/rpmbuild/SOURCES
 ```
 
 ```bash
-tar -czf ~/rpmbuild/SOURCES/reedbrowser-0.6.0.tar.gz --transform 's,^\.,reedbrowser-0.6.0,' --exclude=./build --exclude=./.git .
+tar -czf ~/rpmbuild/SOURCES/reedbrowser-0.7.0.tar.gz --transform 's,^\.,reedbrowser-0.7.0,' --exclude=./build --exclude=./.git .
 ```
 
 ```bash
@@ -196,6 +200,8 @@ flowchart LR
     ext --> bg["Hidden background<br/>WebViews"]
     ext -- "isolated JS world" --> views
     ext -- "DNR → content rules<br/>dnr.hpp" --> views
+    wpm["web-process module<br/>webprocess/"] -- "blocking webRequest<br/>(socket)" --> ext
+    wp --- wpm
     bg <-- "browser.* bridge<br/>ext/api.js" --> ext
     amo(["addons.mozilla.org"]) -- ".xpi" --> ext
 ```
@@ -204,7 +210,9 @@ Every tab is a WebKit view. Normal tabs share one persistent network session
 and private tabs share an ephemeral one. Each extension gets a hidden
 background view, and its content scripts run in an isolated JavaScript world
 that web pages cannot see. Ad-block lists and `declarativeNetRequest` rules are
-both compiled to WebKit content rule lists. More:
+both compiled to WebKit content rule lists. A small module loaded into WebKit's
+web processes hooks every request, so extensions such as uBlock Origin can
+block or rewrite it, and gives extension iframes inside websites their API. More:
 **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
 
 **Tech stack:** C++17, GTK 4, WebKitGTK 6.0, SQLite, json-glib, libarchive,
@@ -249,11 +257,11 @@ AGPL-3.0 compatible.
 
 ## Project status
 
-ReedBrowser is in **active early development (0.6.0)**. It compiles cleanly and
+ReedBrowser is in **active early development (0.7.0)**. It compiles cleanly and
 has been run and driven end to end on Ubuntu 24.04 with WebKitGTK 2.52, and
 `ctest` passes. It has **not** yet been built on Fedora 45 or tested with real
-GPU video. The latest engineering audit, with 13 bugs found and fixed
-(including one that silently denied every extension host permission), is in
+GPU video. The engineering audits (0.7.0: a filter-list bug that hid every
+paragraph on the web, an extension-iframe event leak, and more) are in
 [AUDIT.md](AUDIT.md). Exactly what was and wasn't tested is in
 [BUILD-STATUS.md](BUILD-STATUS.md).
 

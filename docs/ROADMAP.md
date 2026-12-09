@@ -1,11 +1,11 @@
-# Roadmap after 0.6.0
+# Roadmap after 0.7.0
 
-1. Build and run on Fedora 45 on the real laptop (0.6.0 compiles and runs in an Ubuntu 24.04 container with WebKitGTK 2.52); test GPU/video; fix anything Fedora-specific.
-2. Test against real store extensions: uBlock Origin Lite, Bitwarden, Proton Pass, Dark Reader, SponsorBlock, Return YouTube Dislike. File every missing API as an issue.
-3. Blocking `webRequest` needs a WebKit web-process extension (a `.so` loaded into each web process). Prototype it; this is the single biggest gap versus Firefox.
-4. Password manager and form autofill (native, libsecret-backed).
-5. Extension auto-update from AMO.
-6. Downloads popover with progress in the toolbar.
-7. Reader mode (port Epiphany's readability approach, GPL-3.0+ compatible).
-8. Tab discard after measuring WebKit lifecycle APIs; benchmark on the Ryzen 5 7520U / Radeon 610M / ~5 GB RAM target.
-9. Sub-frame `webNavigation` events and `scripting` `allFrames`.
+1. Run on Fedora 45 on the real laptop; test GPU/video; measure memory and start-up on the Ryzen 5 7520U target.
+2. Log in to Proton Pass and Bitwarden with real accounts; fix whatever inline autofill needs (the frame bridge is in place).
+3. More add-ons: SponsorBlock, Return YouTube Dislike, Privacy Badger, Multi-Account Containers (needs `contextualIdentities`).
+4. `web_accessible_resources` enforcement in the `moz-extension://` scheme handler (check the requesting document's origin).
+5. `filterResponseData` (would need response interception in the web process or a network-process hook).
+6. `runtime.onMessageExternal` / `externally_connectable` delivery; `webRequest.onAuthRequired`.
+7. Sub-frame `webNavigation` events and `scripting` `allFrames` (the web-process module can report frames).
+8. Extension auto-update from AMO.
+9. Reader mode (Epiphany's readability approach, GPL-3.0+ compatible); downloads popover.
