@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 cmake_minimum_required(VERSION 3.20)
-project(ReedBrowser VERSION 0.5.2 LANGUAGES CXX)
+project(ReedBrowser VERSION 0.6.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -25,6 +25,7 @@ file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/gen/ext/api_js.h
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/ext/api.js)
 
 add_executable(reedbrowser src/main.cpp src/extensions.cpp src/filters.cpp)
+set_property(SOURCE src/extensions.cpp APPEND PROPERTY OBJECT_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/ext_apis.inc)
 target_include_directories(reedbrowser PRIVATE src ${CMAKE_CURRENT_BINARY_DIR}/gen)
 target_link_libraries(reedbrowser PRIVATE PkgConfig::GTK4 PkgConfig::WEBKIT PkgConfig::JSONGLIB PkgConfig::LIBARCHIVE PkgConfig::CURL SQLite::SQLite3)
 target_compile_options(reedbrowser PRIVATE -Wall -Wextra -Wpedantic -Wno-unused-parameter)
@@ -41,6 +42,11 @@ if(BUILD_TESTING)
   target_link_libraries(test-abp PRIVATE PkgConfig::WEBKIT PkgConfig::JSONGLIB)
   add_test(NAME release-validation COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tools/validate-release.py WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   add_test(NAME dnr-conversion COMMAND test-dnr)
+  add_executable(test-urlutil tools/test-urlutil.cpp)
+  target_include_directories(test-urlutil PRIVATE src)
+  target_link_libraries(test-urlutil PRIVATE PkgConfig::WEBKIT)
+  add_test(NAME url-and-match-patterns COMMAND test-urlutil)
+  add_test(NAME extension-api-js-syntax COMMAND sh -c "command -v node >/dev/null || exit 0; { echo '(function(__cfg){'; cat '${CMAKE_CURRENT_SOURCE_DIR}/src/ext/api.js'; echo '})({})'; } > '${CMAKE_CURRENT_BINARY_DIR}/api-check.js' && node --check '${CMAKE_CURRENT_BINARY_DIR}/api-check.js'")
   # tools/test-importer.cpp needs sample Chromium/Firefox/HTML bookmark files passed as argv[1]; not registered yet.
 endif()
 

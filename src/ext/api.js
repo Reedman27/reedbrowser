@@ -45,6 +45,24 @@ if (typeof self.requestIdleCallback !== "function") {
     self.cancelIdleCallback = (id) => clearTimeout(id);
 }
 
+// MV3 background service workers run here as a page script. Give them the worker globals they use.
+if (ctx === "background" && typeof self.importScripts !== "function") {
+    const base = location.href;
+    self.importScripts = (...urls) => {
+        for (const u of urls) {
+            const abs = new URL(u, base).href;
+            const x = new XMLHttpRequest();
+            x.open("GET", abs, false);
+            x.send();
+            if (x.status && (x.status < 200 || x.status >= 300)) throw new Error("importScripts failed for " + abs);
+            (0, eval)(x.responseText + "\n//# sourceURL=" + abs);
+        }
+    };
+    if (!self.registration) self.registration = { scope: base, showNotification: (title, o) => browser.notifications.create({ type: "basic", title, message: (o && o.body) || "" }), unregister: () => Promise.resolve(true), update: () => Promise.resolve() };
+    if (!self.clients) self.clients = { matchAll: () => Promise.resolve([]), claim: () => Promise.resolve(), openWindow: (url) => browser.tabs.create({ url }) };
+    if (!self.skipWaiting) self.skipWaiting = () => Promise.resolve();
+}
+
 // ---- events ----------------------------------------------------------------
 class Ev {
     constructor(name) { this._l = new Set(); this._name = name; }
@@ -233,19 +251,35 @@ const tabs = wrapAll({
         const tabId = typeof a === "number" ? a : null, d = (typeof a === "number" ? b : a) || {};
         return post("tabs.removeCSS", { tabId, css: d.code, file: d.file });
     },
-    move: () => undefined,
+    move: (ids, props) => post("tabs.move", { ids: Array.isArray(ids) ? ids : [ids], index: props && props.index !== undefined ? props.index : -1 }),
+    duplicate: (id) => post("tabs.duplicate", { id }),
+    goBack: (id) => post("tabs.goBack", { id: typeof id === "number" ? id : -1 }),
+    goForward: (id) => post("tabs.goForward", { id: typeof id === "number" ? id : -1 }),
+    getZoom: (id) => post("tabs.getZoom", { id: typeof id === "number" ? id : -1 }),
+    setZoom: (a, b) => (typeof a === "number" && b !== undefined ? post("tabs.setZoom", { id: a, zoom: b }) : post("tabs.setZoom", { id: -1, zoom: a })),
+    getZoomSettings: () => ({ mode: "automatic", scope: "per-origin", defaultZoomFactor: 1 }),
+    setZoomSettings: () => undefined,
+    captureVisibleTab: () => post("tabs.captureVisibleTab", {}),
+    discard: () => post("tabs.discard", {}),
+    hide: () => post("tabs.hide", {}),
+    show: () => post("tabs.show", {}),
+    highlight: () => post("tabs.highlight", {}).then(() => winObj),
+    detectLanguage: () => "und",
     TAB_ID_NONE: -1,
 });
 tabs.connect = (id, info) => makePort(info || {}, id);  // synchronous: not promise-wrapped
-for (const n of ["onCreated", "onUpdated", "onRemoved", "onActivated", "onReplaced", "onMoved", "onAttached", "onDetached"])
-    tabs[n] = n === "onReplaced" || n === "onMoved" || n === "onAttached" || n === "onDetached" ? inertEv("tabs." + n) : ev("tabs." + n);
+for (const n of ["onCreated", "onUpdated", "onRemoved", "onActivated", "onReplaced", "onMoved", "onAttached", "onDetached", "onHighlighted", "onZoomChange"])
+    tabs[n] = ["onReplaced", "onAttached", "onDetached", "onZoomChange"].includes(n) ? inertEv("tabs." + n) : ev("tabs." + n);
 
 const winObj = { id: 1, focused: true, incognito: false, type: "normal", state: "normal", alwaysOnTop: false };
+const withTabs = (opts) => (opts && opts.populate ? tabs.query({}).then((t) => Object.assign({}, winObj, { tabs: t })) : winObj);
 const windows = wrapAll({
-    getCurrent: () => winObj, getLastFocused: () => winObj, getAll: () => [winObj], get: () => winObj,
+    getCurrent: withTabs, getLastFocused: withTabs, getAll: (o) => Promise.resolve(withTabs(o)).then((w) => [w]), get: (id, o) => withTabs(o),
+    create: (o) => post("windows.create", { o: o || {} }),
+    update: () => winObj, remove: () => undefined,
     WINDOW_ID_NONE: -1, WINDOW_ID_CURRENT: -2,
 });
-windows.onFocusChanged = inertEv("windows.onFocusChanged");
+for (const n of ["onFocusChanged", "onCreated", "onRemoved"]) windows[n] = inertEv("windows." + n);
 
 // ---- browser action (state is kept natively for the toolbar; no popup UI yet) ----
 function actionApi() {
@@ -296,13 +330,13 @@ const i18n = {
 
 // ---- misc namespaces -----------------------------------------------------------
 const permissions = wrapAll({
-    getAll: () => ({ permissions: (manifest.permissions || []).filter((p) => !/[:*]/.test(p)), origins: (manifest.permissions || []).filter((p) => /[:*]/.test(p)).concat(manifest.host_permissions || []) }),
-    contains: () => true,
-    request: () => false,
-    remove: () => false,
+    getAll: () => post("perm.getAll", {}),
+    contains: (p) => post("perm.contains", { p: p || {} }),
+    request: (p) => post("perm.request", { p: p || {} }),
+    remove: (p) => post("perm.remove", { p: p || {} }),
 });
-permissions.onAdded = inertEv("permissions.onAdded");
-permissions.onRemoved = inertEv("permissions.onRemoved");
+permissions.onAdded = ev("permissions.onAdded");
+permissions.onRemoved = ev("permissions.onRemoved");
 
 // Observe-only webRequest: WebKitGTK cannot block or rewrite requests synchronously, so listeners
 // are notified (onBeforeRequest / onCompleted / onErrorOccurred) and "blocking" responses are ignored.
@@ -386,8 +420,91 @@ menus.onClicked.addListener((info, tab) => { const f = menuClicks.get(String(inf
 menus.onShown = inertEv("menus.onShown");
 menus.onHidden = inertEv("menus.onHidden");
 
-const commands = wrapAll({ getAll: () => Object.entries(manifest.commands || {}).map(([name, c]) => ({ name, description: c.description || "", shortcut: (c.suggested_key && c.suggested_key.default) || "" })) });
-commands.onCommand = inertEv("commands.onCommand");
+const commands = wrapAll({
+    getAll: () => post("commands.getAll", {}),
+    update: (d) => post("commands.update", { name: d && d.name, shortcut: (d && d.shortcut) || "" }),
+    reset: (name) => post("commands.reset", { name }),
+});
+commands.onCommand = ev("commands.onCommand");
+commands.onChanged = inertEv("commands.onChanged");
+
+// ---- notifications (desktop notifications through GNotification) ----------------
+const notifications = wrapAll({
+    create: (a, b) => (typeof a === "string" ? post("notifications.create", { id: a, opts: b || {} }) : post("notifications.create", { id: "", opts: a || {} })),
+    update: () => false,
+    clear: (id) => post("notifications.clear", { id: String(id) }),
+    getAll: () => post("notifications.getAll", {}),
+    getPermissionLevel: () => "granted",
+});
+for (const n of ["onClicked", "onClosed"]) notifications[n] = ev("notifications." + n);
+notifications.onButtonClicked = inertEv("notifications.onButtonClicked");
+notifications.onShown = inertEv("notifications.onShown");
+
+// ---- downloads ----------------------------------------------------------------------
+function blobToBase64(url) {
+    return fetch(url).then((r) => r.arrayBuffer()).then((buf) => {
+        const bytes = new Uint8Array(buf); let bin = "";
+        for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+        return btoa(bin);
+    });
+}
+const downloads = wrapAll({
+    download: (o) => {
+        o = Object.assign({}, o);
+        if (typeof o.url === "string" && /^(blob|data):/.test(o.url)) {
+            if (!o.filename && o.url.startsWith("data:")) o.filename = "download";
+            return blobToBase64(o.url).then((data) => post("downloads.download", { o: { url: "", filename: o.filename || "download" }, data }));
+        }
+        return post("downloads.download", { o });
+    },
+    search: (q) => post("downloads.search", { q: q || {} }),
+    erase: (q) => post("downloads.erase", { q: q || {} }),
+    cancel: (id) => post("downloads.cancel", { id }),
+    open: (id) => post("downloads.open", { id }),
+    show: (id) => post("downloads.show", { id }),
+    showDefaultFolder: () => post("downloads.showDefaultFolder", {}),
+    removeFile: (id) => post("downloads.removeFile", { id }),
+    pause: () => { throw new Error("Download cannot be paused"); },
+    resume: () => { throw new Error("Download cannot be resumed"); },
+    getFileIcon: () => "",
+});
+for (const n of ["onCreated", "onChanged", "onErased"]) downloads[n] = ev("downloads." + n);
+
+// ---- bookmarks / history / search / sessions (browser data) ---------------------------
+const dataCall = (op) => (a) => post(op, a || {});
+const bookmarks = wrapAll({
+    getTree: dataCall("bookmarks.getTree"),
+    getChildren: (id) => post("bookmarks.getChildren", { id: String(id) }),
+    getSubTree: (id) => post("bookmarks.getSubTree", { id: String(id) }),
+    get: (ids) => post("bookmarks.get", { ids: Array.isArray(ids) ? ids.map(String) : [String(ids)] }),
+    getRecent: (n) => post("bookmarks.getRecent", { n }),
+    search: (q) => post("bookmarks.search", typeof q === "string" ? { query: q } : (q || {})),
+    create: (b) => post("bookmarks.create", b || {}),
+    update: (id, changes) => post("bookmarks.update", { id: String(id), changes: changes || {} }),
+    remove: (id) => post("bookmarks.remove", { id: String(id) }),
+    removeTree: (id) => post("bookmarks.remove", { id: String(id) }),
+    move: () => undefined,
+});
+for (const n of ["onCreated", "onRemoved", "onChanged"]) bookmarks[n] = ev("bookmarks." + n);
+for (const n of ["onMoved", "onChildrenReordered", "onImportBegan", "onImportEnded"]) bookmarks[n] = inertEv("bookmarks." + n);
+const history = wrapAll({
+    search: (q) => post("history.search", q || {}),
+    getVisits: (d) => post("history.getVisits", d || {}),
+    addUrl: (d) => post("history.addUrl", d || {}),
+    deleteUrl: (d) => post("history.deleteUrl", d || {}),
+    deleteRange: (d) => post("history.deleteRange", d || {}),
+    deleteAll: () => post("history.deleteAll", {}),
+});
+for (const n of ["onVisited", "onVisitRemoved", "onTitleChanged"]) history[n] = inertEv("history." + n);
+const search = wrapAll({
+    get: () => post("search.get", {}),
+    search: (d) => post("search.search", d || {}),
+    query: (d) => post("search.search", d || {}),
+});
+const sessions = wrapAll({ getRecentlyClosed: () => [], restore: () => null, MAX_SESSION_RESULTS: 25, setTabValue: () => undefined, getTabValue: () => undefined, removeTabValue: () => undefined });
+sessions.onChanged = inertEv("sessions.onChanged");
+const idle = wrapAll({ queryState: () => "active", setDetectionInterval: () => undefined });
+idle.onStateChanged = inertEv("idle.onStateChanged");
 
 const privacyProp = () => wrapAll({ get: () => ({ value: "default", levelOfControl: "not_controllable" }), set: () => undefined, clear: () => undefined });
 const privacy = { network: { webRTCIPHandlingPolicy: privacyProp(), networkPredictionEnabled: privacyProp(), prefetchingEnabled: privacyProp(), hyperlinkAuditingEnabled: privacyProp() } };
@@ -438,6 +555,7 @@ const declarativeNetRequest = wrapAll({
 const real = {
     runtime, storage, tabs, windows, alarms, i18n, permissions, webRequest, webNavigation, menus, contextMenus: menus,
     commands, privacy, management, cookies, scripting, contentScripts, declarativeNetRequest,
+    notifications, downloads, bookmarks, history, search, sessions, idle,
     extension: { getURL: runtime.getURL, inIncognitoContext: false, getBackgroundPage: () => (isBg ? window : null) },
     browserAction: actionApi(), action: actionApi(), pageAction: actionApi(),
     dns: wrapAll({ resolve: () => { report("dns.resolve"); throw new Error("dns.resolve is not supported by ReedBrowser"); } }),

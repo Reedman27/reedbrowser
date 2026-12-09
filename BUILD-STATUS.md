@@ -1,23 +1,22 @@
-# Build status — 0.5.2 UI work
+# Build status — 0.6.0
 
-This source update adds a visible application menu, a Settings window, an Extensions page, extension install/remove controls, an explicit install-permissions confirmation, and a persistent dark-mode preference. The new-tab page also follows ReedBrowser's explicit dark-mode selection.
+## Verified in this release
 
-The previous AMO API response parsing fix remains included.
+Built and run on **Ubuntu 24.04, GTK 4.14, WebKitGTK 2.52 (webkitgtk-6.0), GCC 13**, driven under Xvfb with xdotool and screenshots.
 
-## Verification
+- `ctest`: 4/4 pass (release-validation, dnr-conversion, url-and-match-patterns, extension-api-js-syntax).
+- `target=_blank` and `window.open()` open real tabs with `window.opener` set; `window.close()` closes the tab.
+- Site permission bar (Allow / Block / Remember) appears, and remembered answers are stored per origin.
+- Middle-click and Ctrl+click open background tabs; link hover shows in the status bar.
+- Address bar suggestions (bookmarks + history), keyboard selection, and session restore.
+- `tests/extension-apis/`: 22/23 API calls succeed and the 23rd (`captureVisibleTab` without `<all_urls>`) is correctly refused. Extension command shortcut fires.
+- `tests/extension-mv3/` re-run after the match-pattern fix: content scripts, scripting, cookies and tabs.connect now work on matching sites (they were silently denied before).
 
-The source was inspected and edited in this environment, but it was **not compiled or runtime-tested here** because this environment does not have the GTK4 or WebKitGTK 6.0 development packages. Build and runtime verification must be done on the Fedora development machine. Do not treat this archive as a verified release build.
+## Not verified
 
-## Known limitations
+- Fedora 45 build/run (spec updated, not built).
+- Geolocation permission flow (no GeoClue/DBus in the container); notification permission was used to test the same code path.
+- Real GPU, video playback, DRM (EME is enabled but needs a CDM).
+- Real AMO extensions end to end.
 
-- Extensions installed through the UI are loaded on the next browser launch.
-- Per-site extension permission prompts are not implemented; the confirmation screen explains that manifest permissions will be granted.
-- Firefox WebExtensions compatibility is incomplete. In particular, uBlock Origin's blocking APIs and Proton Pass's popup/ports/content-script requirements are not fully implemented.
-- The Firefox Add-ons website's in-page **Add to Firefox** button is not yet integrated with ReedBrowser's native installer.
-- This is an initial settings and extension-management UI, not a feature-complete daily-driver browser yet.
-
-## 0.5.2 customization build fix
-
-- Fixed the custom accent-color callback compile error on GCC 16 / Fedora 45. The callback now uses a dedicated `AccentApplyData` struct instead of placing a comma-containing `std::pair<...>` type inside `G_CALLBACK`, which the C preprocessor incorrectly treated as multiple macro arguments.
-- Release validation script passes all of its checks (also run by ctest) and the source archive passes ZIP integrity validation.
-- A full GTK4/WebKitGTK build was not available in the packaging environment; Fedora runtime build remains the final verification step.
+See [`AUDIT.md`](AUDIT.md) for the bugs found and fixed.

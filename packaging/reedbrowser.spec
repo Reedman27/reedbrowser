@@ -1,5 +1,5 @@
 Name:           reedbrowser
-Version:        0.5.2
+Version:        0.6.0
 Release:        1%{?dist}
 Summary:        A fast, quiet WebKitGTK browser
 License:        AGPL-3.0-only
@@ -37,6 +37,16 @@ private tabs. WebKit handles rendering, GPU compositing and process isolation.
 %{_bindir}/reedbrowser
 
 %changelog
+* Wed Dec 09 2026 ReedBrowser contributors - 0.6.0-1
+- Fix WebExtension host-permission matching (was always denied on WebKitGTK 2.52)
+- Add permissions.request, commands, notifications, downloads, bookmarks,
+  history, search and more tabs/windows APIs for extensions
+- Popups and target=_blank open as real tabs with window.opener
+- Site permission prompts, favicons, mute, TLS error page, per-site zoom,
+  address-bar suggestions, search engine choice, session restore
+- Audit fixes: hidden menu item, import wizard use-after-free, address bar
+  overwrite while typing, Escape swallowing, CSS provider leaks
+
 * Mon Nov 23 2026 ReedBrowser contributors - 0.5.2-1
 - Add HTTPS installation from official Firefox Add-ons listing URLs
 - Resolve current XPI through the AMO API and reuse permission confirmation

@@ -18,6 +18,7 @@
 #include <cctype>
 
 #include "dnr.hpp"
+#include "matchpattern.hpp"
 #include "ext/api_js.h"
 
 namespace fs = std::filesystem;
@@ -188,6 +189,10 @@ struct Ext {
     bool has_permission(const std::string &perm) const;
     bool host_allowed(const std::string &url) const;
     std::set<int> active_tab_grants;  // tabs the user invoked the extension on (activeTab); cleared on navigation
+    std::set<std::string> granted;     // optional permissions / origins the user granted via permissions.request()
+    struct Command { std::string name, shortcut, description; guint keyval = 0; GdkModifierType mods = GdkModifierType(0); };
+    std::vector<Command> commands;
+    std::set<std::string> notifications;  // live notification ids
 };
 
 struct BgCtx { ExtensionManager::Impl *mgr; Ext *ext; };
@@ -235,6 +240,13 @@ struct ExtensionManager::Impl {
     void drop_ports_for(WebKitWebView *view);
     bool dispatch_cookies(MsgCtx *c, const std::string &op, JsonObject *args, ReplyHandle *r);
     bool dispatch_extra(MsgCtx *c, const std::string &op, JsonObject *args, const std::string &sender_url, bool top, ReplyHandle *r);
+    bool dispatch_more(MsgCtx *c, const std::string &op, JsonObject *args, ReplyHandle *r);  // ext_apis.inc
+    std::function<void(const std::string &)> on_open_popup;
+    struct DownloadRec { guint64 id; std::string uuid, url, filename, state = "in_progress"; WebKitDownload *dl = nullptr; };
+    std::vector<DownloadRec> downloads;
+    guint64 next_download_id = 1;
+    std::string download_json(const DownloadRec &d);
+    void parse_commands(Ext &e);
     WebKitWebView *tab_view_for(JsonNode *id_node);
     void add_registered_to(Ext &e, Ext::Reg &g, WebKitUserContentManager *ucm);
     void drop_registered(Ext &e, Ext::Reg &g);
@@ -295,6 +307,7 @@ void ExtensionManager::Impl::load_registry() {
         e->dir = ext_dir + "/" + str_of(o, "dir");
         e->enabled = bool_of(o, "enabled", true);
         e->pending_event = str_of(o, "pending_event");
+        for (auto &g : strings_of(o, "granted")) e->granted.insert(g);
         if (e->id.empty() || e->uuid.empty()) continue;
         e->handler = "reed_" + std::string(e->uuid);
         e->handler.erase(std::remove(e->handler.begin(), e->handler.end(), '-'), e->handler.end());
@@ -311,7 +324,11 @@ void ExtensionManager::Impl::save_registry() {
         if (!first) out += ",";
         first = false;
         out += "{\"id\":" + quote(e->id) + ",\"uuid\":" + quote(e->uuid) + ",\"dir\":" + quote(fs::path(e->dir).filename().string()) +
-               ",\"enabled\":" + (e->enabled ? "true" : "false") + ",\"pending_event\":" + quote(e->pending_event) + "}";
+               ",\"enabled\":" + (e->enabled ? "true" : "false") + ",\"pending_event\":" + quote(e->pending_event);
+        out += ",\"granted\":[";
+        bool f2 = true;
+        for (auto &g : e->granted) { if (!f2) out += ","; f2 = false; out += quote(g); }
+        out += "]}";
     }
     out += "]";
     write_file(registry_path, out);
@@ -414,13 +431,14 @@ bool ExtensionManager::Impl::load_manifest(Ext &e, std::string *err) {
             e.scripts.push_back(std::move(s));
         }
     }
+    parse_commands(e);
     return true;
 }
 
 bool Ext::has_permission(const std::string &perm) const {
     JsonObject *m = manifest.obj();
     for (const auto &p : strings_of(m, "permissions")) if (p == perm) return true;
-    return false;  // optional_permissions are not granted: permissions.request() always declines
+    return granted.count(perm) > 0;  // optional permission granted through permissions.request()
 }
 
 // Host access: manifest host_permissions plus URL-pattern entries in "permissions" (MV2 style).
@@ -429,15 +447,8 @@ bool Ext::host_allowed(const std::string &url) const {
     JsonObject *m = manifest.obj();
     std::vector<std::string> pats = strings_of(m, "host_permissions");
     for (const auto &p : strings_of(m, "permissions")) if (p == "<all_urls>" || p.find("://") != std::string::npos) pats.push_back(p);
-    for (const auto &p : pats) {
-        GError *err = nullptr;
-        WebKitWebExtensionMatchPattern *mp = webkit_web_extension_match_pattern_new_with_string(p.c_str(), &err);
-        if (err) { g_error_free(err); continue; }
-        if (!mp) continue;
-        bool ok = webkit_web_extension_match_pattern_matches_url(mp, url.c_str(), WEBKIT_WEB_EXTENSION_MATCH_PATTERN_OPTIONS_NONE);
-        webkit_web_extension_match_pattern_unref(mp);
-        if (ok) return true;
-    }
+    for (const auto &p : granted) if (p == "<all_urls>" || p.find("://") != std::string::npos) pats.push_back(p);
+    for (const auto &p : pats) if (matchpattern::matches(p, url)) return true;
     return false;
 }
 
@@ -504,7 +515,7 @@ static bool download_https_file(const std::string &url, const std::string &desti
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
     curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "https");
     curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "https");
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "ReedBrowser/0.5.2 (Firefox Add-ons installer)");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "ReedBrowser/0.6.0 (Firefox Add-ons installer)");
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 120L);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_to_file);
@@ -555,7 +566,7 @@ static bool download_amo_xpi(const std::string &input, const std::string &destin
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
     curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "https");
     curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "https");
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "ReedBrowser/0.5.2 (Firefox Add-ons installer)");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "ReedBrowser/0.6.0 (Firefox Add-ons installer)");
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 90L);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_to_string);
@@ -642,7 +653,7 @@ static std::string make_report(const Ext &probe, const std::string &id) {
         std::set<std::string> seen;
         for (auto &s : probe.scripts) for (auto &p : s.matches) if (seen.insert(p).second) report += "    " + p + "\n";
     }
-    report += "  Note: API and site access is enforced at runtime; optional permissions are not granted.\n";
+    report += "  Note: API and site access is enforced at runtime; optional permissions are asked for when the extension requests them.\n";
     return report;
 }
 
@@ -789,7 +800,11 @@ void ExtensionManager::Impl::handle_scheme(WebKitURISchemeRequest *req) {
     std::string data;
     if (path == "/_generated_background_page.html") {
         data = "<!doctype html><meta charset=\"utf-8\"><title>Background</title><body>";
-        for (auto &s : e->bg_scripts) data += std::string("<script") + (e->bg_module ? " type=\"module\"" : "") + " src=\"" + s + "\"></script>";
+        for (auto &s : e->bg_scripts) {
+            gchar *esc = g_markup_escape_text(s.c_str(), -1);
+            data += std::string("<script") + (e->bg_module ? " type=\"module\"" : "") + " src=\"" + esc + "\"></script>";
+            g_free(esc);
+        }
     } else {
         fs::path rel = fs::path(path.empty() ? "/" : path).relative_path().lexically_normal();
         for (auto &part : rel) if (part == "..") { fail(G_IO_ERROR_PERMISSION_DENIED, "path escapes extension"); return; }
@@ -894,10 +909,11 @@ void ExtensionManager::Impl::respond(ReplyHandle *r, const std::string &envelope
 // permission, host access to that page, or an activeTab grant), like Firefox.
 std::string ExtensionManager::Impl::tab_json(const TabInfo &t, const Ext *viewer) {
     bool see = !viewer || viewer->has_permission("tabs") || tab_access(*viewer, t.id, t.url);
-    return "{\"id\":" + std::to_string(t.id) + ",\"windowId\":1,\"index\":0" +
+    return "{\"id\":" + std::to_string(t.id) + ",\"windowId\":1,\"index\":" + std::to_string(t.index) +
            (see ? ",\"url\":" + quote(t.url) + ",\"title\":" + quote(t.title) : std::string()) +
            ",\"active\":" + (t.active ? "true" : "false") + ",\"highlighted\":" + (t.active ? "true" : "false") +
-           ",\"incognito\":false,\"pinned\":false,\"status\":\"complete\"}";
+           ",\"audible\":" + (t.audible ? "true" : "false") + ",\"mutedInfo\":{\"muted\":" + (t.muted ? "true" : "false") + "}" +
+           ",\"incognito\":false,\"pinned\":false,\"discarded\":false,\"status\":" + (t.loading ? "\"loading\"" : "\"complete\"") + "}";
 }
 
 std::string ExtensionManager::Impl::sender_json(MsgCtx *c, const std::string &url, bool top) {
@@ -1008,12 +1024,7 @@ static bool matches_filter(ExtensionManager::TabInfo &t, JsonObject *q) {
         std::vector<std::string> pats = strings_of(q, "url");
         (void)u;
         bool any = pats.empty();
-        for (auto &p : pats) {
-            GError *err = nullptr;
-            WebKitWebExtensionMatchPattern *mp = webkit_web_extension_match_pattern_new_with_string(p.c_str(), &err);
-            if (err) { g_error_free(err); continue; }
-            if (mp) { if (webkit_web_extension_match_pattern_matches_url(mp, t.url.c_str(), WEBKIT_WEB_EXTENSION_MATCH_PATTERN_OPTIONS_NONE)) any = true; webkit_web_extension_match_pattern_unref(mp); }
-        }
+        for (auto &p : pats) if (matchpattern::matches(p, t.url)) any = true;
         if (!any) return false;
     }
     return true;
@@ -1028,7 +1039,9 @@ void ExtensionManager::Impl::dispatch(MsgCtx *c, const std::string &op, JsonObje
         static const std::vector<Need> needs = {
             {"storage.", {"storage"}}, {"menus.", {"menus", "contextMenus"}}, {"scripting.", {"scripting"}},
             {"webreq.", {"webRequest", "webRequestBlocking"}}, {"cookies.", {"cookies"}},
-            {"dnr.", {"declarativeNetRequest", "declarativeNetRequestWithHostAccess", "declarativeNetRequestFeedback"}}};
+            {"dnr.", {"declarativeNetRequest", "declarativeNetRequestWithHostAccess", "declarativeNetRequestFeedback"}},
+            {"downloads.", {"downloads"}}, {"notifications.", {"notifications"}}, {"bookmarks.", {"bookmarks"}},
+            {"history.", {"history"}}, {"search.", {"search"}}, {"tabs.captureVisibleTab", {"<all_urls>", "activeTab"}}};
         for (auto &n : needs) {
             if (op.rfind(n.prefix, 0) != 0) continue;
             bool ok = false;
@@ -1089,6 +1102,7 @@ void ExtensionManager::Impl::dispatch(MsgCtx *c, const std::string &op, JsonObje
         respond_err(r, op + " is only available to the background page"); return;
     }
     if (dispatch_extra(c, op, args, sender_url, top, r)) return;
+    if (dispatch_more(c, op, args, r)) return;
 
     if (op == "tabs.query") {
         JsonObject *q = json_node_get_object(member(args, "q"));
@@ -1136,6 +1150,7 @@ void ExtensionManager::Impl::dispatch(MsgCtx *c, const std::string &op, JsonObje
             std::string url = str_of(p, "url");
             if (!url.empty()) webkit_web_view_load_uri(it->second, url.c_str());
             if (p && bool_of(p, "active") && host.activate_tab) host.activate_tab(id);
+            if (p && member(p, "muted") && host.mute_tab) host.mute_tab(id, bool_of(p, "muted"));
         }
         if (host.list_tabs) for (auto &t : host.list_tabs()) if (t.id == id) { respond_ok(r, tab_json(t, &e)); return; }
         respond_ok(r, "null");
@@ -1202,11 +1217,12 @@ void ExtensionManager::Impl::start_background(Ext &e) {
         Ext &ex = *self->ext;
         ex.bg_ready = true;
         if (!ex.pending_event.empty()) {
-            self->mgr->fire(ex, "runtime.onInstalled", "[{\"reason\":" + quote(ex.pending_event) + "}]", false);
+            self->mgr->fire(ex, "runtime.onInstalled", "[{\"reason\":" + quote(ex.pending_event) + ",\"temporary\":false}]", false);
             ex.pending_event.clear();
             self->mgr->save_registry();
+        } else {
+            self->mgr->fire(ex, "runtime.onStartup", "[]", false);  // not fired on the run that installed it (Firefox behaviour)
         }
-        self->mgr->fire(ex, "runtime.onStartup", "[]", false);
         auto pending = std::move(ex.waiting);
         ex.waiting.clear();
         for (auto &fn : pending) fn();
@@ -2215,3 +2231,5 @@ void ExtensionManager::tab_updated(int id, const std::string &status, const std:
         return "[" + std::to_string(id) + "," + change + "}," + tab_args(d_.get(), id, e) + "]";
     });
 }
+
+#include "ext_apis.inc"

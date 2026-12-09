@@ -1,6 +1,25 @@
-<h1 align="center">ReedBrowser</h1>
-<p align="center"><b>A small, quiet Linux browser built on GTK 4 and WebKitGTK 6.0.</b><br>
-Vertical tabs, a dark UI, Firefox add-on support, and a footprint that suits modest hardware.</p>
+# ReedBrowser
+
+[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0--only-blue.svg)](LICENSE)
+[![Version](https://img.shields.io/badge/version-0.6.0-8A63D2)](packaging/reedbrowser.spec)
+[![GTK 4](https://img.shields.io/badge/GTK-4.14%2B-4A86CF?logo=gtk&logoColor=white)](https://gtk.org)
+[![WebKitGTK 6.0](https://img.shields.io/badge/WebKitGTK-6.0-1F6FEB)](https://webkitgtk.org)
+[![Platform: Linux](https://img.shields.io/badge/platform-Linux-FCC624?logo=linux&logoColor=black)](docs/FEDORA-45.md)
+
+**ReedBrowser is a fast, quiet Linux browser built on GTK 4 and WebKitGTK that
+runs Firefox add-ons.** It has vertical tabs, a dark UI, its own WebExtensions
+runtime, native ad and tracker blocking, and a footprint that suits modest
+hardware. Think Orion, but native on Linux and open source.
+
+You can **build it and use it** as your daily browser, **install add-ons**
+straight from addons.mozilla.org, or **build on it**: it is one small C++
+codebase with no Chromium and no Gecko.
+
+| | |
+|---|---|
+| **Use it** | [Build on Fedora or Ubuntu](#building) in a couple of minutes, then run `./build/reedbrowser`. |
+| **Extend it** | Click *Add to Firefox* on [addons.mozilla.org](https://addons.mozilla.org), or `reedbrowser --install-extension <url>`. [What works →](docs/EXTENSIONS.md) |
+| **Build on it** | [Architecture](docs/ARCHITECTURE.md) · [Roadmap](docs/ROADMAP.md) · [Audit](AUDIT.md) · [Build status](BUILD-STATUS.md) |
 
 <p align="center"><img src="docs/screenshots/home.png" alt="ReedBrowser new-tab page in dark mode" width="900"></p>
 
@@ -11,133 +30,237 @@ Vertical tabs, a dark UI, Firefox add-on support, and a footprint that suits mod
 </tr>
 </table>
 
-## Highlights
+---
 
-- **Native and light.** One WebKit view per tab inside a GTK4 window. Normal tabs share a persistent session, and private tabs use an ephemeral one. WebKit decides how renderer processes are shared.
-- **Dark by design.** A custom dark theme covers the toolbar, tabs, menus, dialogs and the new-tab page. Light and system themes, accent colours and UI density are in Settings.
-- **Bookmarks that behave.** Star a page with Ctrl+D, show a bookmarks bar with Ctrl+Shift+B, and edit, remove, search and organise in the manager (Ctrl+Shift+O). Import from Firefox, Chrome, Chromium or Brave, or from an exported HTML file.
-- **Firefox add-ons.** Install from addons.mozilla.org with the *Add to Firefox* button, or from the command line. See [docs/EXTENSIONS.md](docs/EXTENSIONS.md) for exactly what is supported.
-- **Everyday tools.** History (Ctrl+H), downloads (Ctrl+J), find in page, zoom, print, view source, full screen, reopen closed tab, and session restore.
-- **Privacy defaults.** Intelligent Tracking Prevention, a built-in tracker list, a local-only new-tab page, and site permission requests denied by default.
+## Features
 
-## Firefox extensions
+### Browsing
+- **Native and light.** One WebKit view per tab inside a GTK 4 window. WebKit handles rendering, GPU compositing and process isolation.
+- **Vertical tabs** with favicons, a speaker button to mute noisy tabs (Ctrl+M), drag to reorder, and reopen closed tab.
+- **Real popups.** `target=_blank` and `window.open()` open as tabs with `window.opener` intact, so OAuth and payment sign-ins work; `window.close()` closes the tab.
+- **Smart address bar.** Suggestions from bookmarks and history as you type (↑/↓/Enter), a padlock for secure sites, and a choice of search engine: DuckDuckGo, Startpage, Brave, Google, Bing, Ecosia, Kagi or Mojeek.
+- **Link behaviour you expect.** Middle-click or Ctrl+click opens a background tab, Shift+click a foreground one, and hovering a link shows its address.
+- **Per-site zoom** that is remembered, find in page, print, view source, full screen (video full screen hides the browser chrome), and Web Inspector (F12).
+- **Session restore** (optional) with lazy loading of background tabs.
 
-ReedBrowser has its own WebExtensions runtime on top of WebKitGTK. Install from an add-on page on addons.mozilla.org, or from the command line:
+### Privacy and security
+- **Native ad and tracker blocking** with EasyList, EasyPrivacy and the uBlock lists, compiled to WebKit content rules. Add your own filters, or switch blocking off per site.
+- **Site permission bar.** Camera, microphone, location, notifications and more ask with *Allow* / *Block* / *Remember*. Remembered answers are listed in Settings and can be removed.
+- **Private tabs** use an ephemeral session that is thrown away when the last one closes, never store permission answers, and never run extensions.
+- Intelligent Tracking Prevention, a local-only new-tab page that makes no requests, a clear TLS error page, and *Clear browsing data*.
 
-    reedbrowser --install-extension https://addons.mozilla.org/firefox/addon/ublock-origin-lite/
-    reedbrowser --install-extension /path/to/addon.xpi
-    reedbrowser --list-extensions
-    reedbrowser --remove-extension <id-or-name>
+### Firefox add-ons
+- **Install from AMO** with the real *Add to Firefox* button, a fallback *Install in ReedBrowser* button, or the command line.
+- Background pages **and MV3 service workers**, content scripts, popups, options pages, toolbar buttons with badges, context menus and **keyboard commands**.
+- `declarativeNetRequest`, so **uBlock Origin Lite** blocks ads properly.
+- Permissions are **enforced**, and optional permissions go through a consent prompt, as in Firefox.
 
-Working today: background pages and scripts, content scripts and CSS, popups, options pages and toolbar buttons, `runtime` messaging and ports, `storage`, `tabs`, `scripting`, `declarativeNetRequest` (static and dynamic rules), `cookies`, `webNavigation`, page context menus (`menus`/`contextMenus`), observe-only `webRequest`, `i18n` and `alarms`.
+### Your data
+- **Bookmarks that behave.** Star with Ctrl+D, bookmarks bar with Ctrl+Shift+B, a manager with search and edit (Ctrl+Shift+O). Import from Firefox, Chrome, Chromium, Brave or an HTML export.
+- History (Ctrl+H), downloads (Ctrl+Shift+Y / Ctrl+J), all stored locally in SQLite.
+- **Make it yours.** Dark, light or system theme, accent colours and UI density.
 
-Not supported: blocking `webRequest` (so uBlock Origin's older Manifest V2 build cannot block; use **uBlock Origin Lite**), native messaging, extension keyboard commands, and per-permission prompts. Nothing here is guaranteed to work with every add-on; Proton Pass in particular is untested. Details are in [docs/EXTENSIONS.md](docs/EXTENSIONS.md).
+---
 
-## Implemented in this source build
+## Firefox extension support
 
-- Native GTK4 window and WebKitGTK 6.0 views (no offscreen capture or FLTK).
-- Left-side vertical tabs, close buttons, tab reordering, popup/new-window links opening in tabs.
-- Shared persistent session for normal tabs; one ephemeral session shared by private tabs; it is discarded after the last private tab closes.
-- Lazy loading of restored background tabs: their WebViews are created but navigation starts when selected.
-- Back, forward, reload, stop, home, address/search bar.
-- Local-only new-tab page. It makes no requests until the user submits a search or opens a bookmark.
-- SQLite bookmarks, history, recent pages, and session restore.
-- Download destination handling to the user's Downloads directory.
-- Find in page with live match count, zoom controls, common keyboard shortcuts.
-- WebKit Intelligent Tracking Prevention (ITP).
-- Compiled WebKit content filter with a small built-in tracker/ad-domain starter list.
-- Site permission requests are denied by default in this first build.
-- Fedora RPM spec and desktop integration.
+ReedBrowser implements the WebExtensions API itself on top of WebKitGTK: a
+native bridge in `src/extensions.cpp` plus a `browser.*` / `chrome.*` shim in
+`src/ext/api.js`.
 
-## Fedora 45 build
+| API | Status |
+|---|---|
+| `runtime`, `storage` (local/sync/session), `i18n`, `alarms` | ✅ |
+| `tabs` (query, create, update, move, duplicate, zoom, executeScript, insertCSS, connect, captureVisibleTab, mute) | ✅ |
+| `windows`, `scripting`, `contentScripts` | ✅ |
+| `action` / `browserAction` / `pageAction` (popup, badge, title) | ✅ |
+| `menus` / `contextMenus` | ✅ page context menu |
+| `declarativeNetRequest` (static, dynamic, session rules) | ✅ block / allow / upgradeScheme |
+| `permissions` (request with consent prompt, contains, remove) | ✅ |
+| `commands` (shortcuts, `_execute_action`, update/reset) | ✅ |
+| `notifications`, `downloads`, `bookmarks`, `history`, `search` | ✅ |
+| `cookies`, `webNavigation` | ✅ top frame |
+| `webRequest` | ⚠️ observe only, cannot block |
+| `sessions`, `idle` | ⚠️ stubs |
+| Native messaging, `filterResponseData`, `dns` | ❌ |
 
-Install dependencies:
+```bash
+reedbrowser --install-extension https://addons.mozilla.org/firefox/addon/ublock-origin-lite/
+reedbrowser --install-extension /path/to/addon.xpi
+reedbrowser --list-extensions
+reedbrowser --remove-extension <id-or-name>
+```
+
+The one big gap compared with Firefox is **blocking `webRequest`**. WebKitGTK
+has no synchronous request hook, so the classic uBlock Origin (MV2) installs
+but cannot block. Use **uBlock Origin Lite** or the built-in blocker. Full
+details: **[docs/EXTENSIONS.md](docs/EXTENSIONS.md)**.
+
+---
+
+## Building
+
+### Fedora
 
 ```bash
 sudo dnf install gcc-c++ cmake make pkgconf-pkg-config gtk4-devel webkitgtk6.0-devel sqlite-devel json-glib-devel libarchive-devel libcurl-devel
 ```
 
-Build:
+### Ubuntu / Debian
+
+```bash
+sudo apt install g++ cmake pkg-config libgtk-4-dev libwebkitgtk-6.0-dev libsqlite3-dev libjson-glib-dev libarchive-dev libcurl4-openssl-dev
+```
+
+### Build, test, run
 
 ```bash
 ./build.sh
 ```
 
-Run:
+```bash
+ctest --test-dir build --output-on-failure
+```
 
 ```bash
 ./build/reedbrowser
 ```
 
-Install locally:
+`build.sh` uses two parallel jobs so it does not exhaust low-memory machines;
+override with `JOBS=1` or `JOBS=4`. Install system-wide with
+`sudo cmake --install build --prefix /usr/local`.
 
-```bash
-sudo cmake --install build --prefix /usr/local
-```
-
-The build script defaults to two parallel jobs to avoid exhausting low-memory machines. Override with `JOBS=1` or `JOBS=3` if needed.
-
-## Fedora RPM
-
-From the project root:
+### Fedora RPM
 
 ```bash
 mkdir -p ~/rpmbuild/SOURCES
- tar -czf ~/rpmbuild/SOURCES/reedbrowser-0.5.1.tar.gz --transform 's,^,reedbrowser-0.5.1/,' . --exclude=./build --exclude=./.git
+```
+
+```bash
+tar -czf ~/rpmbuild/SOURCES/reedbrowser-0.6.0.tar.gz --transform 's,^\.,reedbrowser-0.6.0,' --exclude=./build --exclude=./.git .
+```
+
+```bash
 rpmbuild -ba packaging/reedbrowser.spec
 ```
 
-## Data locations
+### Data locations
 
-- Profile/database: `~/.local/share/reedbrowser/`
+- Profile, database and extensions: `~/.local/share/reedbrowser/`
 - WebKit cache: `~/.cache/reedbrowser/`
-- Downloads: the XDG Downloads directory, falling back to `~/Downloads`
+- Downloads: the XDG Downloads folder (changeable in Settings)
 
-## Shortcuts
+---
+
+## Keyboard shortcuts
 
 | Shortcut | Action |
 |---|---|
-| Ctrl+T | New tab |
-| Ctrl+W | Close tab |
+| Ctrl+T / Ctrl+W / Ctrl+F4 | New tab / close tab |
 | Ctrl+Shift+N | New private tab |
 | Ctrl+Shift+T | Reopen closed tab |
-| Ctrl+Shift+O | Bookmark manager |
-| Ctrl+Shift+B | Show/hide bookmarks bar |
-| Ctrl+H | History |
-| Ctrl+J | Downloads |
-| Ctrl+P | Print |
-| Ctrl+U | View page source |
-| F11 | Full screen |
-| Ctrl+L / F6 | Focus address bar |
-| Ctrl+R / F5 | Reload |
-| Alt+Left / Alt+Right | Back / forward |
 | Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
-| Ctrl+D | Bookmark current page |
-| Ctrl+F | Find in page (type to search, Enter / Ctrl+G next, Ctrl+Shift+G previous) |
-| Ctrl++ / Ctrl+- / Ctrl+0 | Zoom in / out / reset |
-| Esc | Stop loading / close find bar |
+| Ctrl+1…9 / Alt+1…9 | Jump to tab |
+| Ctrl+L / Alt+D / F6 | Focus address bar |
+| Ctrl+R / F5 | Reload |
+| Ctrl+Shift+R / Ctrl+F5 | Reload, bypassing the cache |
+| Alt+Left / Alt+Right / Alt+Home | Back / forward / home |
+| Ctrl+D | Bookmark this page |
+| Ctrl+Shift+B / Ctrl+Shift+O | Bookmarks bar / bookmark manager |
+| Ctrl+H | History |
+| Ctrl+J / Ctrl+Shift+Y | Downloads |
+| Ctrl+Shift+A | Extensions |
+| Ctrl+, | Settings |
+| Ctrl+F, F3 / Ctrl+G, Ctrl+Shift+G | Find, next, previous |
+| Ctrl++ / Ctrl+- / Ctrl+0 | Zoom in / out / reset (remembered per site) |
+| Ctrl+M | Mute tab |
+| Ctrl+P / Ctrl+U | Print / view source |
+| F11 | Full screen |
+| F12 / Ctrl+Shift+I | Web Inspector |
+| Esc | Stop loading, close the find bar or suggestions |
 
-## Current limitations — please test before relying on it
+Extensions can claim any shortcut except the core tab and window keys.
 
-This is an early development build, not a finished browser release. As of 0.5.1 it **compiles cleanly and has been run and driven end to end** (Ubuntu 24.04, GTK 4.14, WebKitGTK 2.52, under Xvfb). It has **not** yet been built or run on Fedora 45, and not on real hardware with GPU/video. See `BUILD-STATUS.md` for exactly what was and was not tested.
+---
 
-- The built-in filter is a starter list, not EasyList/uBlock Origin-class filtering.
-- Firefox WebExtensions are not implemented. Epiphany's extension code is a possible future donor/reference, but its current extension support is experimental and tightly integrated with Epiphany.
-- Password manager, autofill, sync, extension UI, permissions UI, print UI, and downloads manager window are not implemented yet.
-- Private tabs are ephemeral, but their existence is visible in the current browser window and they share the same browser UI process.
-- Permission prompts are denied rather than shown in a permission manager.
-- Media playback and hardware acceleration depend on the Fedora WebKitGTK/GStreamer/Mesa stack and must be tested on the Radeon 610M laptop.
-- No performance claims are made until startup, memory, CPU, tab switching, and video playback are measured on the target machine.
+## How it works
 
-## Epiphany source use
+```mermaid
+flowchart LR
+    ui["GTK 4 window<br/>main.cpp"] --> views["WebKitWebView<br/>one per tab"]
+    views --> wp(["WebKit web processes"])
+    ui <--> db[("SQLite<br/>bookmarks, history,<br/>site permissions")]
+    ui --> filters["Content blocker<br/>filters.cpp + abp.hpp"]
+    filters --> views
+    ext["Extension runtime<br/>extensions.cpp"] <--> ui
+    ext --> bg["Hidden background<br/>WebViews"]
+    ext -- "isolated JS world" --> views
+    ext -- "DNR → content rules<br/>dnr.hpp" --> views
+    bg <-- "browser.* bridge<br/>ext/api.js" --> ext
+    amo(["addons.mozilla.org"]) -- ".xpi" --> ext
+```
 
-The uploaded Epiphany source was inspected as an architectural reference, especially its tab/WebKit integration, browser session model, downloads, history, and extension subsystem. This 0.4.0 implementation does **not** copy Epiphany source files. It uses the public WebKitGTK API and the existing ReedBrowser AGPL-3.0-only project license.
+Every tab is a WebKit view. Normal tabs share one persistent network session
+and private tabs share an ephemeral one. Each extension gets a hidden
+background view, and its content scripts run in an isolated JavaScript world
+that web pages cannot see. Ad-block lists and `declarativeNetRequest` rules are
+both compiled to WebKit content rule lists. More:
+**[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
 
-## License
+**Tech stack:** C++17, GTK 4, WebKitGTK 6.0, SQLite, json-glib, libarchive,
+libcurl, CMake, plus vanilla JavaScript for the extension shim. No Electron,
+no Chromium, no Gecko.
 
-GNU Affero General Public License version 3 only (`AGPL-3.0-only`). See `LICENSE`.
+---
 
-## Settings and appearance
+## Development & AI Assistance
 
-Open the application menu at the right end of the navigation toolbar and select **Settings & extensions**. The settings window includes an Appearance page with a persistent dark-mode toggle, an Extensions page for viewing/installing/removing extensions, and an About page. See [Settings UI](docs/SETTINGS-UI.md) for current behavior and limitations.
+ReedBrowser was developed with substantial assistance from Anthropic's Claude
+AI models.
 
+These models assisted with software architecture, implementation, debugging,
+code reviews, testing, documentation, and ongoing development.
+
+The project is maintained by Reedman27, who directs development, makes project
+decisions and reviews changes.
+
+AI-assisted development is an important part of the project's workflow, with
+changes subject to testing and review.
+
+*ReedBrowser is an independent project. It is not affiliated with, sponsored
+by, or endorsed by Anthropic, Mozilla, Kagi or the WebKit project. "Firefox" is
+a trademark of the Mozilla Foundation and is used here only to describe add-on
+compatibility.*
+
+---
+
+## Contributing
+
+Bug reports, ideas and pull requests are welcome. Build with `./build.sh`, make
+sure `ctest --test-dir build` passes, and for extension work run the test
+add-ons in `tests/extension-mv3/` and `tests/extension-apis/`. Keep new code
+AGPL-3.0 compatible.
+
+## Bugs and support
+
+- **Found a bug or have an idea?** [Open an issue](https://github.com/Reedman27/reedbrowser/issues/new).
+- **An add-on doesn't work?** Include its AMO link and the `[ext]` lines from the terminal.
+- ReedBrowser is a personal project maintained in spare time. Help is best-effort.
+
+## Project status
+
+ReedBrowser is in **active early development (0.6.0)**. It compiles cleanly and
+has been run and driven end to end on Ubuntu 24.04 with WebKitGTK 2.52, and
+`ctest` passes. It has **not** yet been built on Fedora 45 or tested with real
+GPU video. The latest engineering audit, with 13 bugs found and fixed
+(including one that silently denied every extension host permission), is in
+[AUDIT.md](AUDIT.md). Exactly what was and wasn't tested is in
+[BUILD-STATUS.md](BUILD-STATUS.md).
+
+## License and credits
+
+ReedBrowser is released under the [GNU Affero General Public License v3.0 only](LICENSE). © 2026 Reedman27.
+
+- Rendering by [WebKitGTK](https://webkitgtk.org) (LGPL-2.1 / BSD); UI by [GTK](https://gtk.org) (LGPL-2.1+).
+- Some behaviour ported from [GNOME Web (Epiphany)](https://gitlab.gnome.org/GNOME/epiphany) (GPL-3.0-or-later, combined under AGPL-3.0 section 13). See [docs/EPIPHANY-REUSE.md](docs/EPIPHANY-REUSE.md).
+- Filter lists from [EasyList](https://easylist.to) and [uBlock Origin](https://github.com/uBlockOrigin/uAssets) are downloaded at runtime under their own licences.

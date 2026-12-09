@@ -47,3 +47,10 @@ WebKitGTK's `WebKitWebExtensionMode` (Manifest V2/V3) does not itself provide a 
 7. Downloads, cookies, alarms, notifications, menus.
 8. Request interception/declarative rules and extension permissions.
 9. Test real extensions; only then advertise compatibility.
+
+## Ported in 0.6.0
+
+Epiphany is GPL-3.0-or-later. GPLv3 and AGPLv3 section 13 explicitly allow combining the two, so logic can be adapted into ReedBrowser as long as the combined work stays under AGPL-3.0 and credit is kept.
+
+- **Link-click disposition** (from `ephy-web-view.c` / `ephy-window.c` decide-policy handling): middle-click or Ctrl+click on a link opens a background tab, Shift+click a foreground tab. Reimplemented in `on_decide_policy` in `src/main.cpp`.
+- **Extension API coverage**: the `commands`, `downloads`, `notifications` groups listed above now exist in ReedBrowser's own runtime (`src/ext_apis.inc`), following the same namespace split. No Epiphany source file was copied verbatim.

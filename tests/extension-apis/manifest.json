@@ -1,0 +1,14 @@
+{
+  "manifest_version": 3,
+  "name": "ReedBrowser API test",
+  "version": "1.0",
+  "description": "Exercises commands, notifications, downloads, bookmarks, history, permissions, search and the extra tabs/windows APIs. Results are printed to stderr as RESULT lines.",
+  "background": { "service_worker": "sw.js" },
+  "permissions": ["storage", "notifications", "downloads", "bookmarks", "history", "tabs", "search"],
+  "optional_permissions": ["cookies"],
+  "host_permissions": ["http://127.0.0.1/*"],
+  "commands": {
+    "say-hello": { "suggested_key": { "default": "Ctrl+Shift+Y" }, "description": "Say hello" }
+  },
+  "browser_specific_settings": { "gecko": { "id": "api-test@reedbrowser" } }
+}

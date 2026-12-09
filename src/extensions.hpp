@@ -24,6 +24,8 @@ public:
         int id = 0;
         std::string url, title;
         bool active = false;
+        int index = 0;
+        bool audible = false, muted = false, loading = false;
     };
     // The browser supplies its tab model; the runtime never touches browser internals.
     struct Host {
@@ -31,6 +33,12 @@ public:
         std::function<int(const std::string &url, bool active)> open_tab;  // returns new tab id
         std::function<void(int id)> close_tab;
         std::function<void(int id)> activate_tab;
+        std::function<void(int id, int index)> move_tab;
+        std::function<void(int id, bool muted)> mute_tab;
+        // Ask the user a yes/no question (permission prompts). The callback runs once, later.
+        std::function<void(const std::string &title, const std::string &body, std::function<void(bool)> done)> confirm;
+        // Browser data owned by the browser (bookmarks.*, history.*, search.*): returns false + error on failure.
+        std::function<bool(const std::string &op, const std::string &args_json, std::string *result_json)> data_api;
     };
 
     ExtensionManager(std::string data_dir, WebKitNetworkSession *session, Host host);
@@ -67,6 +75,12 @@ public:
     void set_ui_callbacks(std::function<void()> actions_changed, std::function<void(const std::string &uuid)> open_options);
     void start_new();                                    // start extensions installed while running
     void set_enabled(const std::string &uuid, bool on);  // stops / starts it immediately, including in open tabs
+
+    // Keyboard shortcuts declared in manifest "commands". Returns true if a shortcut matched.
+    bool handle_key(guint keyval, GdkModifierType mods, int active_tab);
+    void set_popup_opener(std::function<void(const std::string &uuid)> open_popup);
+    // A desktop notification created by notifications.create was clicked.
+    void notification_clicked(const std::string &uuid, const std::string &notification_id);
 
     // Extension entries for the page context menu (menus.create / contextMenus.create).
     struct MenuItem { std::string uuid, ext_name, id, title, parent, type; bool enabled = true, checked = false; };

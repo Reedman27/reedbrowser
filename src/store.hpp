@@ -18,6 +18,13 @@ struct Bookmark {
     std::string title, uri, folder;
 };
 
+struct HistoryItem {
+    long long id = 0;
+    std::string title, uri;
+    long long visited = 0;  // unix seconds
+    int visits = 0;
+};
+
 struct DownloadRow {
     std::string name, path, state;
 };
@@ -40,6 +47,8 @@ public:
         exec("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT NOT NULL);");
         exec("CREATE TABLE IF NOT EXISTS zoom(host TEXT PRIMARY KEY, level REAL NOT NULL);");
         exec("CREATE TABLE IF NOT EXISTS session(pos INTEGER PRIMARY KEY, uri TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 0);");
+        exec("CREATE TABLE IF NOT EXISTS site_permissions(origin TEXT NOT NULL, kind TEXT NOT NULL, allow INTEGER NOT NULL, PRIMARY KEY(origin, kind));");
+        exec("CREATE INDEX IF NOT EXISTS history_uri ON history(uri);");
         exec("CREATE TABLE IF NOT EXISTS downloads(id INTEGER PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL, state TEXT NOT NULL, finished INTEGER NOT NULL);");
         exec("DELETE FROM history WHERE id NOT IN (SELECT id FROM history ORDER BY visited DESC LIMIT 20000);");
         return true;
@@ -83,6 +92,55 @@ public:
         return out;
     }
     void delete_history(long long id) { run1("DELETE FROM history WHERE id=?", id); }
+    // One row per URL: latest title and visit, and how many times it was visited.
+    std::vector<HistoryItem> history_items(const std::string &filter, int limit, long long since = 0) {
+        std::vector<HistoryItem> out;
+        sqlite3_stmt *st = prep("SELECT MAX(id), title, uri, MAX(visited), COUNT(*) FROM history WHERE (title LIKE ?1 ESCAPE '\\' OR uri LIKE ?1 ESCAPE '\\') AND visited >= ?3 "
+                                "GROUP BY uri ORDER BY MAX(visited) DESC LIMIT ?2");
+        if (!st) return out;
+        bind(st, 1, like(filter));
+        sqlite3_bind_int(st, 2, limit);
+        sqlite3_bind_int64(st, 3, since);
+        while (sqlite3_step(st) == SQLITE_ROW)
+            out.push_back({sqlite3_column_int64(st, 0), text(st, 1), text(st, 2), sqlite3_column_int64(st, 3), sqlite3_column_int(st, 4)});
+        sqlite3_finalize(st);
+        return out;
+    }
+    std::vector<long long> visit_times(const std::string &uri) {
+        std::vector<long long> out;
+        sqlite3_stmt *st = prep("SELECT visited FROM history WHERE uri=? ORDER BY visited DESC LIMIT 500");
+        if (!st) return out;
+        bind(st, 1, uri);
+        while (sqlite3_step(st) == SQLITE_ROW) out.push_back(sqlite3_column_int64(st, 0));
+        sqlite3_finalize(st);
+        return out;
+    }
+    void delete_history_uri(const std::string &uri) {
+        sqlite3_stmt *st = prep("DELETE FROM history WHERE uri=?");
+        if (st) { bind(st, 1, uri); sqlite3_step(st); }
+        sqlite3_finalize(st);
+    }
+    void delete_history_range(long long from, long long to) {
+        sqlite3_stmt *st = prep("DELETE FROM history WHERE visited >= ? AND visited <= ?");
+        if (st) { sqlite3_bind_int64(st, 1, from); sqlite3_bind_int64(st, 2, to); sqlite3_step(st); }
+        sqlite3_finalize(st);
+    }
+    // Address-bar suggestions: bookmarks first, then the most visited/recent history matches.
+    std::vector<Row> suggest(const std::string &text_in, int limit) {
+        std::vector<Row> out;
+        if (text_in.empty()) return out;
+        sqlite3_stmt *st = prep("SELECT id,title,uri FROM ("
+                                " SELECT id, title, uri, 1000000 AS score FROM bookmarks WHERE title LIKE ?1 ESCAPE '\\' OR uri LIKE ?1 ESCAPE '\\'"
+                                " UNION ALL"
+                                " SELECT MAX(id), title, uri, COUNT(*) * 10 + MAX(visited) / 86400 AS score FROM history WHERE title LIKE ?1 ESCAPE '\\' OR uri LIKE ?1 ESCAPE '\\' GROUP BY uri"
+                                ") GROUP BY uri ORDER BY MAX(score) DESC LIMIT ?2");
+        if (!st) return out;
+        bind(st, 1, like(text_in));
+        sqlite3_bind_int(st, 2, limit);
+        while (sqlite3_step(st) == SQLITE_ROW) out.push_back({sqlite3_column_int64(st, 0), text(st, 1), text(st, 2)});
+        sqlite3_finalize(st);
+        return out;
+    }
     void clear_history() { exec("DELETE FROM history;"); }
 
     // ---- bookmarks
@@ -104,6 +162,14 @@ public:
         sqlite3_finalize(st);
     }
     void delete_bookmark(long long id) { run1("DELETE FROM bookmarks WHERE id=?", id); }
+    // Returns the new id, or 0 if the URL is already bookmarked.
+    long long add_bookmark_in(const std::string &title, const std::string &uri, const std::string &folder) {
+        sqlite3_stmt *st = prep("INSERT OR IGNORE INTO bookmarks(title,uri,folder,created) VALUES(?,?,?,strftime('%s','now'))");
+        long long id = 0;
+        if (st) { bind(st, 1, title.empty() ? uri : title); bind(st, 2, uri); bind(st, 3, folder); if (sqlite3_step(st) == SQLITE_DONE && sqlite3_changes(db_) > 0) id = sqlite3_last_insert_rowid(db_); }
+        sqlite3_finalize(st);
+        return id;
+    }
     std::vector<Row> bookmarks(const std::string &filter = "") {
         std::vector<Row> out;
         sqlite3_stmt *st = prep("SELECT id,title,uri FROM bookmarks WHERE title LIKE ?1 ESCAPE '\\' OR uri LIKE ?1 ESCAPE '\\' ORDER BY title COLLATE NOCASE");
@@ -169,6 +235,33 @@ public:
         sqlite3_stmt *st = prep("INSERT OR REPLACE INTO meta(k,v) VALUES(?,?)");
         if (st) { bind(st, 1, k); bind(st, 2, v); sqlite3_step(st); }
         sqlite3_finalize(st);
+    }
+
+    // ---- site permissions: 1 = allow, 0 = block, -1 = ask
+    int site_permission(const std::string &origin, const std::string &kind) {
+        sqlite3_stmt *st = prep("SELECT allow FROM site_permissions WHERE origin=? AND kind=?");
+        int v = -1;
+        if (st) { bind(st, 1, origin); bind(st, 2, kind); if (sqlite3_step(st) == SQLITE_ROW) v = sqlite3_column_int(st, 0); }
+        sqlite3_finalize(st);
+        return v;
+    }
+    void set_site_permission(const std::string &origin, const std::string &kind, int allow) {
+        sqlite3_stmt *st = allow < 0 ? prep("DELETE FROM site_permissions WHERE origin=?1 AND kind=?2")
+                                     : prep("INSERT OR REPLACE INTO site_permissions(origin,kind,allow) VALUES(?1,?2,?3)");
+        if (!st) return;
+        bind(st, 1, origin); bind(st, 2, kind);
+        if (allow >= 0) sqlite3_bind_int(st, 3, allow);
+        sqlite3_step(st);
+        sqlite3_finalize(st);
+    }
+    struct SitePermission { std::string origin, kind; int allow; };
+    std::vector<SitePermission> site_permissions() {
+        std::vector<SitePermission> out;
+        sqlite3_stmt *st = prep("SELECT origin,kind,allow FROM site_permissions ORDER BY origin, kind");
+        if (!st) return out;
+        while (sqlite3_step(st) == SQLITE_ROW) out.push_back({text(st, 0), text(st, 1), sqlite3_column_int(st, 2)});
+        sqlite3_finalize(st);
+        return out;
     }
 
     // ---- zoom
