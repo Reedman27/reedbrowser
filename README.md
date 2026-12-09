@@ -1,15 +1,26 @@
-<h1 align="center">ReedBrowser</h1>
-<p align="center"><b>A small, quiet Linux browser built on GTK 4 and WebKitGTK 6.0.</b><br>
-Vertical tabs, a dark UI, Firefox add-on support, and a footprint that suits modest hardware.</p>
+# ReedBrowser
 
-<p align="center"><img src="docs/screenshots/home.png" alt="ReedBrowser new-tab page in dark mode" width="900"></p>
+[![Fedora 45 build](https://github.com/Reedman27/reedbrowser/actions/workflows/fedora-build.yml/badge.svg)](https://github.com/Reedman27/reedbrowser/actions/workflows/fedora-build.yml)
+[![License: AGPL-3.0-only](https://img.shields.io/badge/license-AGPL--3.0--only-blue.svg)](LICENSE)
+![GTK 4 + WebKitGTK 6.0](https://img.shields.io/badge/GTK%204-WebKitGTK%206.0-4A86CF?logo=gtk&logoColor=white)
 
-<table>
-<tr>
-<td width="50%"><img src="docs/screenshots/page.png" alt="Browsing with vertical tabs and the bookmarks bar"><br><sub>Vertical tabs, bookmarks bar, starred page</sub></td>
-<td width="50%"><img src="docs/screenshots/manager.png" alt="Bookmark manager"><br><sub>Bookmark manager with search, edit and import</sub></td>
-</tr>
-</table>
+**ReedBrowser is a small, quiet Linux browser built on GTK 4 and WebKitGTK
+6.0.** Vertical tabs, a dark UI, Firefox add-on support, and a footprint that
+suits modest hardware.
+
+| | |
+|---|---|
+| **Use it** | [Build on Fedora 45](#fedora-45-build) or [build an RPM](#fedora-rpm) |
+| **Extend it** | [Firefox extensions](#firefox-extensions) · [docs/EXTENSIONS.md](docs/EXTENSIONS.md) |
+| **Build on it** | [Architecture](docs/ARCHITECTURE.md) · [Roadmap](docs/ROADMAP.md) · [Build status](BUILD-STATUS.md) |
+
+![ReedBrowser new-tab page in dark mode](docs/screenshots/home.png)
+
+| Vertical tabs, bookmarks bar, starred page | Bookmark manager with search, edit and import |
+|---|---|
+| ![Browsing with vertical tabs and the bookmarks bar](docs/screenshots/page.png) | ![Bookmark manager](docs/screenshots/manager.png) |
+
+---
 
 ## Highlights
 
@@ -32,6 +43,8 @@ ReedBrowser has its own WebExtensions runtime on top of WebKitGTK. Install from 
 Working today: background pages and scripts, content scripts and CSS, popups, options pages and toolbar buttons, `runtime` messaging and ports, `storage`, `tabs`, `scripting`, `declarativeNetRequest` (static and dynamic rules), `cookies`, `webNavigation`, page context menus (`menus`/`contextMenus`), observe-only `webRequest`, `i18n` and `alarms`.
 
 Not supported: blocking `webRequest` (so uBlock Origin's older Manifest V2 build cannot block; use **uBlock Origin Lite**), native messaging, extension keyboard commands, and per-permission prompts. Nothing here is guaranteed to work with every add-on; Proton Pass in particular is untested. Details are in [docs/EXTENSIONS.md](docs/EXTENSIONS.md).
+
+---
 
 ## Implemented in this source build
 
@@ -87,6 +100,8 @@ mkdir -p ~/rpmbuild/SOURCES
 rpmbuild -ba packaging/reedbrowser.spec
 ```
 
+---
+
 ## Data locations
 
 - Profile/database: `~/.local/share/reedbrowser/`
@@ -117,6 +132,8 @@ rpmbuild -ba packaging/reedbrowser.spec
 | Ctrl++ / Ctrl+- / Ctrl+0 | Zoom in / out / reset |
 | Esc | Stop loading / close find bar |
 
+---
+
 ## Current limitations — please test before relying on it
 
 This is an early development build, not a finished browser release. As of 0.5.1 it **compiles cleanly and has been run and driven end to end** (Ubuntu 24.04, GTK 4.14, WebKitGTK 2.52, under Xvfb). It has **not** yet been built or run on Fedora 45, and not on real hardware with GPU/video. See `BUILD-STATUS.md` for exactly what was and was not tested.
@@ -129,15 +146,53 @@ This is an early development build, not a finished browser release. As of 0.5.1 
 - Media playback and hardware acceleration depend on the Fedora WebKitGTK/GStreamer/Mesa stack and must be tested on the Radeon 610M laptop.
 - No performance claims are made until startup, memory, CPU, tab switching, and video playback are measured on the target machine.
 
-## Epiphany source use
-
-The uploaded Epiphany source was inspected as an architectural reference, especially its tab/WebKit integration, browser session model, downloads, history, and extension subsystem. This 0.4.0 implementation does **not** copy Epiphany source files. It uses the public WebKitGTK API and the existing ReedBrowser AGPL-3.0-only project license.
-
-## License
-
-GNU Affero General Public License version 3 only (`AGPL-3.0-only`). See `LICENSE`.
-
 ## Settings and appearance
 
 Open the application menu at the right end of the navigation toolbar and select **Settings & extensions**. The settings window includes an Appearance page with a persistent dark-mode toggle, an Extensions page for viewing/installing/removing extensions, and an About page. See [Settings UI](docs/SETTINGS-UI.md) for current behavior and limitations.
 
+---
+
+## Development & AI Assistance
+
+ReedBrowser was developed with substantial assistance from Anthropic's Claude AI
+models.
+
+These models assisted with software architecture, implementation, debugging,
+code reviews, testing, documentation, and ongoing development.
+
+The project is maintained by Reedman27, who directs development, makes project
+decisions, reviews changes, and tests the results.
+
+AI-assisted development is an important part of the project's workflow, with
+changes subject to testing and review.
+
+*ReedBrowser is an independent project. It is not affiliated with, sponsored by,
+or endorsed by Anthropic.*
+
+---
+
+## Contributing
+
+Bug reports, ideas and pull requests are welcome. Please include your
+distro, WebKitGTK version and steps to reproduce.
+
+## Bugs and support
+
+- **Found a bug or have an idea?** [Open an issue](https://github.com/Reedman27/reedbrowser/issues).
+- ReedBrowser is a personal project maintained in spare time. Help is best-effort
+  and there's no support SLA.
+
+## Project status
+
+ReedBrowser is actively developed and changes often. Read
+[Current limitations](#current-limitations--please-test-before-relying-on-it)
+and [BUILD-STATUS.md](BUILD-STATUS.md) before relying on it as your daily
+browser.
+
+## License and credits
+
+ReedBrowser is released under the GNU Affero General Public License version 3
+only (`AGPL-3.0-only`). See [LICENSE](LICENSE). © 2026 Reedman27.
+
+- Web engine: [WebKitGTK](https://webkitgtk.org/). UI toolkit: [GTK 4](https://www.gtk.org/).
+- **Epiphany source use:** The uploaded Epiphany source was inspected as an architectural reference, especially its tab/WebKit integration, browser session model, downloads, history, and extension subsystem. This 0.4.0 implementation does **not** copy Epiphany source files. It uses the public WebKitGTK API and the existing ReedBrowser AGPL-3.0-only project license. Details in [docs/EPIPHANY-REUSE.md](docs/EPIPHANY-REUSE.md).
