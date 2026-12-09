@@ -886,7 +886,10 @@ void ExtensionManager::Impl::run_js(WebKitWebView *view, const std::string &worl
 
 void ExtensionManager::Impl::fire(Ext &e, const std::string &name, const std::string &args_json, bool to_tabs) {
     std::string body = "window.__reedFire(" + quote(name) + ", JSON.parse(p)); return null;";
-    if (e.bg) run_js(e.bg, "", body, args_json, nullptr);
+    if (e.bg && e.bg_ready) run_js(e.bg, "", body, args_json, nullptr);
+    // A background page that is still loading has no listeners yet: queue the event (as Firefox does) instead of
+    // running it against a half-loaded document, where it would be lost.
+    else if (e.bg) e.waiting.push_back([this, &e, body, args_json]() { if (e.bg) run_js(e.bg, "", body, args_json, nullptr); });
     if (!to_tabs) return;
     for (auto &[view, info] : views)
         if (std::find(info.attached.begin(), info.attached.end(), &e) != info.attached.end())
@@ -1750,6 +1753,8 @@ bool ExtensionManager::Impl::dispatch_extra(MsgCtx *c, const std::string &op, Js
     }
     if (op == "webreq.listen") { e.webreq_listening = true; respond_ok(r, "null"); return true; }
     if (op == "webreq.blocking") {  // the full, current list of URL patterns that need a synchronous answer
+        // Only the background page's own listeners are asked (window.__reedWRBlock runs there), so only it may set the list.
+        if (c->tab_id >= 0 || c->page || !top) { respond_ok(r, "null"); return true; }
         if (!e.has_permission("webRequestBlocking")) { respond_err(r, "The \"webRequestBlocking\" permission is required for blocking webRequest listeners."); return true; }
         e.wr_patterns.clear();
         if (JsonArray *a = arr_of(args, "urls"))
@@ -1866,8 +1871,11 @@ bool ExtensionManager::Impl::dispatch_extra(MsgCtx *c, const std::string &op, Js
         respond_ok(r, quote(e.registered.back().id));
         return true;
     }
-    if (op == "scripting.unregisterContentScripts") {
+    // contentScripts.register()'s handle (MV2, no "scripting" permission needed) unregisters through here too,
+    // but always by id: an empty list must not mean "all" for it.
+    if (op == "scripting.unregisterContentScripts" || op == "contentScripts.unregister") {
         std::vector<std::string> ids = strings_of(args, "ids");
+        if (op == "contentScripts.unregister" && ids.empty()) { respond_ok(r, "null"); return true; }
         bool all = ids.empty();
         for (auto it = e.registered.begin(); it != e.registered.end();) {
             if (all || std::find(ids.begin(), ids.end(), it->id) != ids.end()) { drop_registered(e, *it); it = e.registered.erase(it); }

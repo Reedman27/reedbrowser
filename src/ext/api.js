@@ -343,12 +343,12 @@ permissions.onRemoved = ev("permissions.onRemoved");
 // cancel or rewrite request headers. onCompleted / onErrorOccurred / onHeadersReceived / onResponseStarted
 // are observe-only (WebKitGTK exposes responses to the UI process only after the fact).
 function patternToRegExp(p) {
-    if (p === "<all_urls>") return /^(https?|wss?|ftp):\/\//;
-    const m = /^(\*|https?|wss?|ftp):\/\/([^\/]*)(\/.*)$/.exec(p);
+    if (p === "<all_urls>") return /^(?:https?|wss?|ftp|data|file):/;
+    const m = /^(\*|[a-z][a-z0-9+.-]*):\/\/([^\/]*)(\/.*)$/.exec(p);
     if (!m) return null;
     const esc = (t) => t.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
-    const scheme = m[1] === "*" ? "(?:https?|wss?)" : m[1];
-    let host = m[2] === "*" ? "[^/]*" : m[2].startsWith("*.") ? "(?:[^/]*\\.)?" + esc(m[2].slice(2)) : esc(m[2]);
+    const scheme = m[1] === "*" ? "(?:https?|wss?)" : esc(m[1]);
+    const host = m[2] === "*" ? "[^/]*" : m[2].startsWith("*.") ? "(?:[^/]*\\.)?" + esc(m[2].slice(2)) : esc(m[2]);
     return new RegExp("^" + scheme + ":\\/\\/" + host + "(?::\\d+)?" + esc(m[3]) + "$");
 }
 // Events answered in the web-process round trip (every listener of these needs it, blocking or not).
@@ -384,7 +384,7 @@ class ReqEv extends Ev {
         if (had && (had.blocking || SYNC_EVENTS.has(this._name))) publishSyncUrls();
     }
     _match(flt, d) {
-        if (flt.res.length && !flt.res.some((r) => r.test(d.url))) return false;
+        if (!flt.res.some((r) => r.test(d.url))) return false;  // a filter whose patterns all fail to parse matches nothing
         if (flt.types && !flt.types.includes(d.type)) return false;
         if (flt.tabId !== undefined && flt.tabId !== d.tabId) return false;
         return true;
@@ -431,9 +431,20 @@ for (const n of ["onBeforeRequest", "onBeforeSendHeaders", "onSendHeaders", "onH
 for (const n of ["onAuthRequired", "onBeforeRedirect"]) webRequest[n] = inertEv("webRequest." + n);
 // filterResponseData is deliberately absent (not a throwing stub) so feature checks such as uBlock Origin's
 // `typeof browser.webRequest.filterResponseData === "function"` take their fallback path.
+// "Primed listeners" (Firefox does the same): the UI only routes a request here because this extension's
+// blocking patterns from the last session wanted it. Background scripts often register their listeners late
+// (uBlock Origin's ES modules use top-level await, so it happens after the load event), so during startup a
+// request waits for a matching blocking listener to exist instead of slipping through unfiltered.
+const wrStart = Date.now();
+const PRIME_MS = 8000;
+async function primed(ev, d) {
+    const has = () => [...ev._f.values()].some((f) => f.blocking && ev._match(f, d));
+    while (!has() && Date.now() - wrStart < PRIME_MS) await new Promise((r) => setTimeout(r, 20));
+}
 if (ctx === "background") Object.defineProperty(self, "__reedWRBlock", {
     value: async (d) => {
         const req = Object.assign({}, d); delete req.requestHeaders;
+        await primed(events["webRequest.onBeforeRequest"], req);
         const a = await events["webRequest.onBeforeRequest"]._block(req, false);
         if (a.cancel || a.redirectUrl) return a;
         const b = await events["webRequest.onBeforeSendHeaders"]._block(d, true);
@@ -597,7 +608,7 @@ const contentScripts = wrapAll({
         const split = (arr) => { const files = [], code = []; for (const x of arr || []) { if (typeof x === "string") files.push(x); else if (x.file) files.push(x.file); else if (x.code) code.push(x.code); } return [files, code]; };
         const [jf, jc] = split(opts.js), [cf, cc] = split(opts.css);
         o.js = jf; o.jsCode = jc; o.css = cf; o.cssCode = cc;
-        return post("contentScripts.register", { opts: o }).then((id) => ({ unregister: () => post("scripting.unregisterContentScripts", { ids: [id] }) }));
+        return post("contentScripts.register", { opts: o }).then((id) => ({ unregister: () => post("contentScripts.unregister", { ids: [id] }) }));
     },
 });
 

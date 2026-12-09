@@ -41,8 +41,11 @@ gint64 g_retry_after = 0;             // monotonic µs; back off after a failed 
 unsigned g_seq = 0;
 std::string g_inbuf;
 
-constexpr int kTimeoutMs = 1500;      // generous: a stuck background page must not hang pages forever
-constexpr int kMainFrameTimeoutMs = 4000;
+// Generous, because extensions legitimately hold requests while they start (uBlock Origin waits for its
+// filter lists; primed listeners wait up to 8 s for the background page), but bounded so that a hung
+// background page cannot hang every tab: after this the request is allowed.
+constexpr int kTimeoutMs = 10000;
+constexpr int kMainFrameTimeoutMs = 12000;
 
 std::string quote(const char *s) {
     std::string o = "\"";
@@ -76,6 +79,7 @@ void set_filters(const char *json) {
         }
     }
     g_object_unref(p);
+    if (g_getenv("REED_DEBUG_WEBREQUEST")) g_message("[webRequest:%d] %zu filter pattern(s)", getpid(), g_patterns.size());
 }
 
 void disconnect() {
@@ -148,6 +152,8 @@ bool wanted(const char *uri) {
 
 gboolean on_send_request(WebKitWebPage *page, WebKitURIRequest *req, WebKitURIResponse *redirected, gpointer) {
     const char *uri = webkit_uri_request_get_uri(req);
+    static const bool debug = g_getenv("REED_DEBUG_WEBREQUEST") != nullptr;
+    if (debug) g_message("[webRequest:%d] send-request %s wanted=%d", getpid(), uri, wanted(uri));
     if (!wanted(uri)) return FALSE;
     const char *doc = webkit_web_page_get_uri(page);
     // An extension's own pages never go through webRequest.

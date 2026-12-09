@@ -98,7 +98,9 @@ void ExtensionManager::Impl::wr_handle(GOutputStream *out, const std::string &li
     JsonObject *o = req.obj();
     if (!o) return;
     gint64 seq = member(o, "seq") ? json_node_get_int(member(o, "seq")) : 0;
+    static const bool debug = g_getenv("REED_DEBUG_WEBREQUEST") != nullptr;
     auto reply = [out = G_OUTPUT_STREAM(g_object_ref(out)), seq](const std::string &body) {
+        if (debug && !body.empty()) g_message("[webRequest]   #%" G_GINT64_FORMAT " -> %s", seq, body.c_str());
         std::string l = "{\"seq\":" + std::to_string(seq) + (body.empty() ? "" : "," + body) + "}\n";
         g_output_stream_write_all(out, l.data(), l.size(), nullptr, nullptr, nullptr);
         g_object_unref(out);
@@ -106,8 +108,7 @@ void ExtensionManager::Impl::wr_handle(GOutputStream *out, const std::string &li
 
     int tab = -1;
     guint64 page = member(o, "page") ? static_cast<guint64>(json_node_get_int(member(o, "page"))) : 0;
-    static const bool debug = g_getenv("REED_DEBUG_WEBREQUEST") != nullptr;
-    if (debug) g_message("[webRequest] page %" G_GUINT64_FORMAT " asks about %s", page, str_of(o, "url").c_str());
+    if (debug) g_message("[webRequest] #%" G_GINT64_FORMAT " page %" G_GUINT64_FORMAT " asks about %s", seq, page, str_of(o, "url").c_str());
     if (!view_for_page(page, &tab)) { if (debug) g_message("[webRequest]   not a tab: allowed"); reply(""); return; }  // private tab or not a tab: extensions never see it
 
     std::string url = str_of(o, "url"), doc = str_of(o, "doc"), method = str_of(o, "method", "GET"), dest = str_of(o, "dest"), mode;

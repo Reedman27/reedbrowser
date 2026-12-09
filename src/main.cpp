@@ -17,6 +17,7 @@
 #include <cstring>
 #include <functional>
 #include <map>
+#include <set>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -1320,6 +1321,39 @@ static void remove_extension_clicked(GtkButton *, gpointer data) {
     std::string msg; bool ok = a->browser->ext && a->browser->ext->remove(v, &msg);
     extension_message(a->browser, ok ? "Extension removed" : "Removal failed", msg);
 }
+static GtkWidget *settings_section(const char *title, const char *description, GtkWidget *parent);
+// Add-ons verified to work in ReedBrowser (see docs/EXTENSIONS.md "Tested add-ons"). Installed from
+// addons.mozilla.org, so users get the official, Mozilla-signed builds and the normal consent dialog.
+struct RecommendedAddon { const char *gecko_id, *amo_slug, *name, *blurb; };
+static const RecommendedAddon kRecommendedAddons[] = {
+    {"uBlock0@raymondhill.net", "ublock-origin", "uBlock Origin", "Blocks ads, trackers and malware sites. Full blocking engine, not the Lite version."},
+};
+static void add_recommended_addons(Browser *b, GtkWidget *parent) {
+    GtkWidget *sec = settings_section("Recommended add-ons", "Tested in ReedBrowser. Installed from addons.mozilla.org.", parent);
+    std::set<std::string> have;
+    if (b->ext) for (auto &x : b->ext->list()) have.insert(x.id);
+    for (const auto &a : kRecommendedAddons) {
+        GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+        GtkWidget *text = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2); gtk_widget_set_hexpand(text, TRUE);
+        GtkWidget *n = gtk_label_new(a.name); gtk_widget_add_css_class(n, "heading"); gtk_widget_set_halign(n, GTK_ALIGN_START);
+        GtkWidget *d = gtk_label_new(a.blurb); gtk_label_set_wrap(GTK_LABEL(d), TRUE); gtk_widget_add_css_class(d, "dim-label"); gtk_widget_set_halign(d, GTK_ALIGN_START); gtk_label_set_xalign(GTK_LABEL(d), 0);
+        gtk_box_append(GTK_BOX(text), n); gtk_box_append(GTK_BOX(text), d);
+        bool installed = have.count(a.gecko_id) > 0;
+        GtkWidget *btn = gtk_button_new_with_label(installed ? "Installed" : "Install");
+        gtk_widget_set_valign(btn, GTK_ALIGN_CENTER);
+        gtk_widget_set_sensitive(btn, !installed);
+        if (!installed) gtk_widget_add_css_class(btn, "suggested-action");
+        g_object_set_data(G_OBJECT(btn), "amo-source", const_cast<char *>(a.amo_slug));
+        g_signal_connect(btn, "clicked", G_CALLBACK(+[](GtkButton *bt, gpointer data) {
+            std::string src = std::string("amo:") + static_cast<const char *>(g_object_get_data(G_OBJECT(bt), "amo-source"));
+            gtk_widget_set_sensitive(GTK_WIDGET(bt), FALSE);
+            gtk_button_set_label(bt, "Installing…");
+            start_extension_install(static_cast<Browser *>(data), nullptr, src, -1);
+        }), b);
+        gtk_box_append(GTK_BOX(row), text); gtk_box_append(GTK_BOX(row), btn);
+        gtk_box_append(GTK_BOX(sec), row);
+    }
+}
 static GtkWidget *settings_section(const char *title, const char *description, GtkWidget *parent) {
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 5);
     GtkWidget *label = gtk_label_new(title); gtk_widget_add_css_class(label, "title-3"); gtk_widget_set_halign(label, GTK_ALIGN_START); gtk_box_append(GTK_BOX(box), label);
@@ -1409,6 +1443,7 @@ static void show_settings(Browser *b) {
     const char *tab_options[] = {"Left","Top","Right","Bottom",nullptr}; GtkWidget *tabs=gtk_drop_down_new_from_strings(tab_options); gtk_drop_down_set_selected(GTK_DROP_DOWN(tabs),b->tab_position=="top"?1:b->tab_position=="right"?2:b->tab_position=="bottom"?3:0); gtk_widget_set_halign(tabs,GTK_ALIGN_START); gtk_widget_set_size_request(tabs,240,-1); gtk_box_append(GTK_BOX(appearance),tabs);
     g_signal_connect(tabs,"notify::selected",G_CALLBACK(+[](GObject*o,GParamSpec*,gpointer d){Browser*br=static_cast<Browser*>(d);guint v=gtk_drop_down_get_selected(GTK_DROP_DOWN(o));br->tab_position=v==1?"top":v==2?"right":v==3?"bottom":"left";apply_appearance(br);}),b);
     GtkWidget *exts = page("Extensions");
+    add_recommended_addons(b, exts);
     GtkWidget *et = gtk_label_new("Installed extensions"); gtk_widget_add_css_class(et,"title-2"); gtk_widget_set_halign(et,GTK_ALIGN_START); gtk_box_append(GTK_BOX(exts),et);
     GtkWidget *scroll=gtk_scrolled_window_new(); gtk_widget_set_vexpand(scroll,TRUE); gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(scroll),170); GtkWidget *text=gtk_text_view_new(); gtk_text_view_set_editable(GTK_TEXT_VIEW(text),FALSE); gtk_text_view_set_cursor_visible(GTK_TEXT_VIEW(text),FALSE); gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(text),GTK_WRAP_WORD_CHAR); std::string list=b->ext?b->ext->describe():"Extension manager unavailable."; gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(text)),list.c_str(),-1); gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll),text); gtk_box_append(GTK_BOX(exts),scroll);
     GtkWidget *il=gtk_label_new("Install from Firefox Add-ons or a local package"); gtk_widget_set_halign(il,GTK_ALIGN_START); gtk_box_append(GTK_BOX(exts),il); GtkWidget *ir=gtk_box_new(GTK_ORIENTATION_HORIZONTAL,8); GtkWidget *ie=gtk_entry_new(); gtk_widget_set_hexpand(ie,TRUE); gtk_entry_set_placeholder_text(GTK_ENTRY(ie),"AMO URL or local .xpi/.zip path"); GtkWidget *ib=gtk_button_new_with_label("Install"); auto *ia=new ExtAction{b,ie}; g_signal_connect_data(ib,"clicked",G_CALLBACK(install_extension_clicked),ia,+[](gpointer p,GClosure*){delete static_cast<ExtAction*>(p);},GConnectFlags(0)); gtk_box_append(GTK_BOX(ir),ie);gtk_box_append(GTK_BOX(ir),ib);gtk_box_append(GTK_BOX(exts),ir);
