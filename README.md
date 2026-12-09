@@ -89,7 +89,8 @@ native bridge in `src/extensions.cpp` plus a `browser.*` / `chrome.*` shim in
 
 ```bash
 reedbrowser --install-extension https://addons.mozilla.org/firefox/addon/ublock-origin/
-reedbrowser --install-extension /path/to/addon.xpi
+reedbrowser --install-extension amo:darkreader              # AMO slug
+reedbrowser --install-extension /path/to/addon.xpi --yes    # also .zip or an unpacked folder; --yes skips the prompt
 reedbrowser --list-extensions
 reedbrowser --remove-extension <id-or-name>
 ```
@@ -164,9 +165,9 @@ rpmbuild -ba packaging/reedbrowser.spec
 | Ctrl+T / Ctrl+W / Ctrl+F4 | New tab / close tab |
 | Ctrl+Shift+N | New private tab |
 | Ctrl+Shift+T | Reopen closed tab |
-| Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
+| Ctrl+Tab / Ctrl+Shift+Tab, Ctrl+PageDown / Ctrl+PageUp | Next / previous tab |
 | Ctrl+1…9 / Alt+1…9 | Jump to tab |
-| Ctrl+L / Alt+D / F6 | Focus address bar |
+| Ctrl+L / Alt+D | Focus address bar |
 | Ctrl+R / F5 | Reload |
 | Ctrl+Shift+R / Ctrl+F5 | Reload, bypassing the cache |
 | Alt+Left / Alt+Right / Alt+Home | Back / forward / home |
