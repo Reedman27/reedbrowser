@@ -14,7 +14,7 @@
 
 namespace fs = std::filesystem;
 
-static const char *kFormatVersion = "abp1";
+static const char *kFormatVersion = "abp3";
 
 const std::vector<FilterList> &FilterManager::catalog() {
     static const std::vector<FilterList> v = {
@@ -204,7 +204,10 @@ void FilterManager::rebuild() {
                     char **ids = webkit_user_content_filter_store_fetch_identifiers_finish(WEBKIT_USER_CONTENT_FILTER_STORE(src), r);
                     for (char **p = ids; p && *p; ++p)
                         if (strncmp(*p, "reed-abp-", 9) == 0 && std::string(*p).find(c->keep) == std::string::npos)
-                            webkit_user_content_filter_store_remove(WEBKIT_USER_CONTENT_FILTER_STORE(src), *p, nullptr, nullptr, nullptr);
+                            webkit_user_content_filter_store_remove(WEBKIT_USER_CONTENT_FILTER_STORE(src), *p, nullptr,
+                                +[](GObject *st, GAsyncResult *res, gpointer) {  // WebKit requires a callback
+                                    webkit_user_content_filter_store_remove_finish(WEBKIT_USER_CONTENT_FILTER_STORE(st), res, nullptr);
+                                }, nullptr);
                     g_strfreev(ids); delete c;
                 }, new Ctx{self, s->hash});
                 delete s;

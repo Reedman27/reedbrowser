@@ -130,4 +130,9 @@ inline std::string origin_of(const std::string &uri) {
     return out;
 }
 
+// What ReedBrowser reports where it has to look like Firefox: addons.mozilla.org (it only offers
+// "Add to Firefox" to Firefox) and extension pages, whose code picks Firefox/Chrome/Safari code paths
+// from navigator.userAgent (WebKit's default "Safari" sends Bitwarden down its Safari-app path).
+inline const char *firefox_user_agent() { return "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0"; }
+
 }  // namespace urlutil

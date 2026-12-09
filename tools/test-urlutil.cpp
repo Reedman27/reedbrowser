@@ -50,6 +50,17 @@ int main() {
     expect(matches("file:///home/*", "file:///home/user/a.txt"), "file pattern");
     expect(!matches("https://example.org", "https://example.org/"), "pattern without a path is invalid");
 
+    using matchpattern::covers;
+    expect(covers("https://*/*", "https://account.proton.me/*"), "covers: wildcard host");
+    expect(covers("<all_urls>", "https://pass.proton.me/*"), "covers: <all_urls>");
+    expect(covers("*://*/*", "http://example.org/a/*"), "covers: * scheme, narrower path");
+    expect(covers("*://*.proton.me/*", "https://*.proton.me/*"), "covers: same wildcard subdomain");
+    expect(covers("*://*.proton.me/*", "https://pass.proton.me/*"), "covers: subdomain");
+    expect(!covers("https://*/*", "http://example.org/*"), "covers: scheme differs");
+    expect(!covers("https://example.org/*", "https://*/*"), "covers: narrower does not cover wider");
+    expect(!covers("https://*.proton.me/*", "https://*/*"), "covers: subdomain wildcard does not cover all");
+    expect(!covers("https://*/*", "<all_urls>"), "covers: only <all_urls> covers <all_urls>");
+
     if (failures) { std::printf("%d failure(s)\n", failures); return 1; }
     std::printf("urlutil + matchpattern: all tests passed\n");
     return 0;

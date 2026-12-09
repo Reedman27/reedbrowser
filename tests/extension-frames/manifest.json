@@ -1,0 +1,14 @@
+{
+  "manifest_version": 3,
+  "name": "ReedBrowser extension-frame test",
+  "version": "1.0",
+  "browser_specific_settings": { "gecko": { "id": "frames-test@reedbrowser.test" } },
+  "permissions": ["storage"],
+  "host_permissions": ["http://127.0.0.1/*"],
+  "background": { "scripts": ["bg.js"] },
+  "content_scripts": [
+    { "matches": ["http://127.0.0.1/*"], "js": ["content.js"], "run_at": "document_end" },
+    { "matches": ["http://127.0.0.1/*"], "js": ["main-world.js"], "run_at": "document_start", "world": "MAIN" }
+  ],
+  "web_accessible_resources": [{ "resources": ["frame.html", "frame.js"], "matches": ["http://127.0.0.1/*"] }]
+}

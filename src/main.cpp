@@ -79,6 +79,11 @@ struct Browser {
     Store store;
     std::unique_ptr<ExtensionManager> ext;
     std::unique_ptr<FilterManager> filters;
+    // Start-up: main-frame loads wait (briefly) for the blocking lists, as Epiphany does, so the first
+    // pages are not shown unfiltered while the compiled lists are still being read from disk.
+    bool lists_ready = false;
+    guint lists_hold_timer = 0;
+    std::vector<std::pair<int, std::string>> held_loads;  // tab id, uri
     int next_tab_id{1};
     std::vector<std::unique_ptr<Tab>> tabs;
     std::unordered_map<WebKitDownload *, std::string> downloads;
@@ -504,6 +509,16 @@ static void start_content_filter(Browser *b) {
     g_bytes_unref(source);
 }
 
+static void release_held_loads(Browser *b) {
+    b->lists_ready = true;
+    if (b->lists_hold_timer) { g_source_remove(b->lists_hold_timer); b->lists_hold_timer = 0; }
+    auto held = std::move(b->held_loads);
+    b->held_loads.clear();
+    for (auto &h : held)
+        for (auto &t : b->tabs)
+            if (t->id == h.first) { webkit_web_view_load_uri(t->view, h.second.c_str()); break; }
+}
+
 static void start_filter_lists(Browser *b) {
     Browser *bp = b;
     b->filters = std::make_unique<FilterManager>(b->data_dir,
@@ -515,7 +530,15 @@ static void start_filter_lists(Browser *b) {
             const char *u = webkit_web_view_get_uri(tab->view);
             apply_lists(bp, tab.get(), host_of(u ? u : ""));
         }
+        if (!bp->lists_ready) release_held_loads(bp);
     };
+    // never hold pages for long: no lists enabled, a slow disk or a failed compile
+    b->lists_hold_timer = g_timeout_add(4000, +[](gpointer p) -> gboolean {
+        auto *br = static_cast<Browser *>(p);
+        br->lists_hold_timer = 0;
+        release_held_loads(br);
+        return G_SOURCE_REMOVE;
+    }, b);
     b->filters->start();
 }
 
@@ -687,6 +710,12 @@ static WebKitWebView *on_create_view(WebKitWebView *view, WebKitNavigationAction
 }
 
 static void on_switch_page(GtkNotebook *, GtkWidget *, guint, gpointer data) {
+    // Like Firefox, an extension popup closes when the user (or the extension, e.g. "Sign in" opening a tab) changes tab.
+    if (Browser *bb = static_cast<Browser *>(data); bb->ext_box)
+        for (GtkWidget *c = gtk_widget_get_first_child(bb->ext_box); c; c = gtk_widget_get_next_sibling(c)) {
+            GtkWidget *btn = GTK_IS_OVERLAY(c) ? gtk_overlay_get_child(GTK_OVERLAY(c)) : c;  // buttons sit in a badge overlay
+            if (btn && GTK_IS_MENU_BUTTON(btn)) gtk_menu_button_popdown(GTK_MENU_BUTTON(btn));
+        }
     Browser *b = static_cast<Browser *>(data);
     b->address_dirty = false;
     Tab *tab = active_tab(b);
@@ -1979,7 +2008,7 @@ static void handle_reed_uri(Browser *b, WebKitWebView *view, const std::string &
 
 static void set_site_user_agent(WebKitWebView *view, const std::string &uri) {
     // addons.mozilla.org only shows "Add to Firefox" to browsers that identify as Firefox.
-    static const char *ff = "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0";
+    const char *ff = urlutil::firefox_user_agent();
     WebKitSettings *st = webkit_web_view_get_settings(view);
     bool amo = host_is(uri, "addons.mozilla.org");
     const char *current = webkit_settings_get_user_agent(st);
@@ -1998,6 +2027,14 @@ static gboolean on_decide_policy(WebKitWebView *view, WebKitPolicyDecision *deci
         if (!u) return FALSE;
         std::string uri = u;
         if (uri.rfind("reed://", 0) == 0) { webkit_policy_decision_ignore(decision); handle_reed_uri(b, view, uri); return TRUE; }
+        if (!b->lists_ready && b->filters && type == WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION &&
+            webkit_navigation_action_get_frame_name(na) == nullptr &&
+            (uri.rfind("http://", 0) == 0 || uri.rfind("https://", 0) == 0) &&
+            g_strcmp0(webkit_uri_request_get_http_method(req), "POST") != 0) {
+            webkit_policy_decision_ignore(decision);  // replayed by release_held_loads()
+            b->held_loads.emplace_back(tab->id, uri);
+            return TRUE;
+        }
         if (!tab->private_mode && looks_like_xpi(uri) && uri.rfind("https://", 0) == 0) {
             webkit_policy_decision_ignore(decision); queue_reed_action(b, "xpi", 0, uri); return TRUE;
         }
@@ -2040,8 +2077,41 @@ static void ext_popover_show(GtkPopover *pop, gpointer d) {
     if (!c->browser->ext) return;
     WebKitWebView *v = c->browser->ext->create_popup(c->uuid);
     if (!v) return;
-    gtk_widget_set_size_request(GTK_WIDGET(v), 400, 560);
+    // Sized to its content like Firefox (max 800x600). Start small so scrollHeight reflects the content, then
+    // measure a few times while single-page popups (Proton Pass, Bitwarden, uBlock) render.
+    gtk_widget_set_size_request(GTK_WIDGET(v), 320, 120);
     gtk_popover_set_child(pop, GTK_WIDGET(v));
+    g_signal_connect(v, "load-changed", G_CALLBACK(+[](WebKitWebView *view, WebKitLoadEvent ev, gpointer) {
+        if (ev != WEBKIT_LOAD_FINISHED) return;
+        for (guint delay : {0u, 150u, 500u, 1200u, 2500u}) {
+            g_timeout_add_full(G_PRIORITY_DEFAULT, delay, +[](gpointer p) -> gboolean {
+                auto *wv = WEBKIT_WEB_VIEW(p);
+                if (!gtk_widget_get_parent(GTK_WIDGET(wv))) return G_SOURCE_REMOVE;  // popup already closed
+                static const char *kMeasure =
+                    "const de = document.documentElement, b = document.body;"
+                    "const old = de.style.width; de.style.width = 'max-content';"
+                    "const w = Math.max(de.getBoundingClientRect().width, b ? b.scrollWidth : 0);"
+                    "de.style.width = old;"
+                    "const h = Math.max(de.scrollHeight, b ? b.scrollHeight : 0, b ? b.getBoundingClientRect().height : 0);"
+                    "[Math.ceil(w), Math.ceil(h)].join(',')";
+                webkit_web_view_evaluate_javascript(wv, kMeasure, -1, nullptr, nullptr, nullptr, +[](GObject *src, GAsyncResult *res, gpointer) {
+                    JSCValue *val = webkit_web_view_evaluate_javascript_finish(WEBKIT_WEB_VIEW(src), res, nullptr);
+                    if (!val) return;
+                    char *str = jsc_value_to_string(val);
+                    int w = 0, h = 0;
+                    if (str && sscanf(str, "%d,%d", &w, &h) == 2 && w > 0 && h > 0) {
+                        int cw = 0, ch = 0;
+                        gtk_widget_get_size_request(GTK_WIDGET(src), &cw, &ch);
+                        w = std::clamp(w, 200, 800); h = std::clamp(h, 60, 600);
+                        if (w > cw || h > ch) gtk_widget_set_size_request(GTK_WIDGET(src), std::max(w, cw), std::max(h, ch));
+                    }
+                    g_free(str);
+                    g_object_unref(val);
+                }, nullptr);
+                return G_SOURCE_REMOVE;
+            }, g_object_ref(view), g_object_unref);
+        }
+    }), nullptr);
 }
 static void ext_popover_closed(GtkPopover *pop, gpointer) { gtk_popover_set_child(pop, nullptr); }  // destroys the popup page
 
@@ -2402,6 +2472,11 @@ static void activate(GtkApplication *app, gpointer data) {
     apply_css(b->theme == "dark");
     if (b->ext) b->ext->start();
     b->window = gtk_application_window_new(app);
+    void (*on_active)(GObject *, GParamSpec *, gpointer) = [](GObject *w, GParamSpec *, gpointer data) {
+        auto *br = static_cast<Browser *>(data);
+        if (br->ext) br->ext->window_focus(gtk_window_is_active(GTK_WINDOW(w)));
+    };
+    g_signal_connect(b->window, "notify::is-active", G_CALLBACK(on_active), b);
     g_signal_connect(b->window, "close-request", G_CALLBACK(on_close_request), b);
     gtk_window_set_title(GTK_WINDOW(b->window), "ReedBrowser");
     gtk_window_set_default_size(GTK_WINDOW(b->window), 1120, 760);
@@ -3043,6 +3118,7 @@ int main(int argc, char **argv) {
         if (tab->session) g_object_unref(tab->session);
     }
     browser.ext.reset();
+    if (browser.lists_hold_timer) g_source_remove(browser.lists_hold_timer);
     browser.filters.reset();
     if (browser.content_filter) g_object_unref(browser.content_filter);
     if (browser.filter_store) g_object_unref(browser.filter_store);

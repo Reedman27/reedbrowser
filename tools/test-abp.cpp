@@ -21,7 +21,38 @@ static bool compile(WebKitUserContentFilterStore *store, const std::string &json
     g_bytes_unref(bytes);
     return ok_flag;
 }
+// With no arguments: parser regression checks (no WebKit needed).
+static int self_test() {
+    auto conv = [](const std::string &list) { abp::Lists L; abp::parse_list(list, L); std::string all; for (auto &c : abp::to_webkit_chunks(L)) all += c; return all; };
+    // Entity domains ("site.*") cannot be expressed: the rule must be dropped, never widened to every site.
+    std::string j = conv("uploadrar.*##.fs-5, p, ul, li\n");
+    assert(j.find("css-display-none") == std::string::npos);
+    j = conv("uploadrar.*,example.com##.x\n");                 // the expressible domain survives
+    assert(j.find("*example.com") != std::string::npos && j.find("uploadrar") == std::string::npos);
+    j = conv("~uploadrar.*##.generic-ad\n");                  // only a negated entity: still generic, minus nothing
+    assert(j.find(".generic-ad") != std::string::npos);
+    j = conv("/^re/##.x\n");
+    assert(j.find("css-display-none") == std::string::npos);
+    j = conv("||ads.example^$domain=site.*\n");               // network: only entity initiators -> dropped
+    assert(j.find("ads") == std::string::npos);
+    j = conv("||ads.example^$domain=site.*|other.com\n");
+    assert(j.find("*other.com") != std::string::npos && j.find("site.") == std::string::npos);
+    j = conv("example.com##p\n");
+    assert(j.find("\"if-domain\":[\"*example.com\"]") != std::string::npos);
+    // $generichide only stops generic hiding; the site's own rules still apply. $elemhide stops both.
+    j = conv("##.gen\nsite.com##.spec\n@@||site.com^$generichide\n");
+    assert(j.find("\"unless-domain\":[\"*site.com\"]") != std::string::npos && j.find(".spec") != std::string::npos);
+    j = conv("##.gen\nsite.com##.spec\n@@||site.com^$elemhide\n");
+    assert(j.find("\"unless-domain\":[\"*site.com\"]") != std::string::npos && j.find(".spec") == std::string::npos);
+    // EasyList's local-address exceptions
+    j = conv("##.gen\n@@://127.0.0.1$generichide\n@@://localhost:$generichide\n@@://192.168.$generichide\n");
+    assert(j.find("*127.0.0.1") != std::string::npos && j.find("*localhost") != std::string::npos && j.find("192.168") == std::string::npos);
+    std::printf("abp self-test: ok\n");
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 1) return self_test();
     abp::Lists L;
     for (int i = 1; i < argc; ++i) { std::ifstream f(argv[i]); std::stringstream ss; ss << f.rdbuf(); abp::parse_list(ss.str(), L); }
     std::printf("lines=%d network=%d exceptions=%d cosmetic=%d skipped(option=%d cosmetic=%d other=%d)\n", L.st.lines, L.st.network, L.st.exceptions, L.st.cosmetic, L.st.skipped_option, L.st.skipped_cosmetic, L.st.skipped_other);

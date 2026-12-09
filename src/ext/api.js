@@ -14,9 +14,18 @@ const isBg = ctx === "background";
 const NO_RECEIVER = "Could not establish connection. Receiving end does not exist.";
 
 // ---- native bridge -------------------------------------------------------
+// Extension pages inside a tab ("frame") have no script-message handler (it would be visible to the website);
+// the web-process module gives them __reedFrameSend instead (see src/webprocess/).
+const viaFrame = ctx === "frame";
 function post(op, args) {
-    return window.webkit.messageHandlers[handler]
-        .postMessage({ op, args: args || {}, url: location.href, top: window === window.top })
+    const msg = { op, args: args || {}, url: location.href, top: window === window.top };
+    const sent = viaFrame
+        ? new Promise((resolve, reject) => {
+            if (typeof self.__reedFrameSend !== "function") { reject(new Error("extension bridge unavailable")); return; }
+            self.__reedFrameSend(JSON.stringify(msg), (env) => { try { resolve(JSON.parse(env)); } catch (e) { reject(e); } });
+        })
+        : window.webkit.messageHandlers[handler].postMessage(msg);
+    return sent
         .then((env) => {
             if (env && env.ok) return env.value;
             throw new Error((env && env.error) || "extension bridge error");
@@ -33,10 +42,23 @@ function report(path) {
 // page that dies during start-up (a blank popup, say) leaves no trace at all.
 if (ctx !== "content") {
     const send = (m) => { try { post("log", { msg: "[" + ctx + "] " + m }).catch(() => {}); } catch (_) {} };
-    addEventListener("error", (ev) => send("error: " + ev.message + " (" + (ev.filename || "").split("/").slice(-2).join("/") + ":" + ev.lineno + ")"));
-    addEventListener("unhandledrejection", (ev) => send("unhandled rejection: " + String(ev.reason && ev.reason.message || ev.reason) + " " + ((ev.reason && ev.reason.stack) || "")));
+    addEventListener("error", (ev) => {
+        // A cross-origin script's error is sanitized to "Script error." with no location; nothing more is knowable.
+        if (ev.message === "Script error." && !ev.filename && !ev.error) return;
+        send("error: " + ev.message + " (" + (ev.filename || "").split("/").slice(-2).join("/") + ":" + ev.lineno + ")" +
+             (ev.error && ev.error.stack ? "\n" + ev.error.stack : ""));
+    });
+    const describe = (r) => {
+        if (r && r.message) return String(r.message);
+        if (r && typeof r === "object") { try { return JSON.stringify(r).slice(0, 300); } catch (e) { /* cyclic */ } }
+        return String(r);
+    };
+    addEventListener("unhandledrejection", (ev) => send("unhandled rejection: " + describe(ev.reason) + " " + ((ev.reason && ev.reason.stack) || "")));
     const ce = console.error.bind(console);
-    console.error = (...a) => { send("console.error: " + a.map((x) => (x && x.stack) || String(x)).join(" ")); ce(...a); };
+    // WebKit's Error#stack has frames only (no "Name: message" line as in Firefox/V8): add it back
+    const fmt = (x) => (x instanceof Error ? x.name + ": " + x.message + (x.stack ? "\n" + x.stack : "") : typeof x === "object" && x ? describe(x) : String(x));
+    console.error = (...a) => { send("console.error: " + a.map(fmt).join(" ")); ce(...a); };
+    if (__cfg.debugWarn) { const cw = console.warn.bind(console); console.warn = (...a) => { send("console.warn: " + a.map(fmt).join(" ")); cw(...a); }; }
 }
 
 // WebKit has no requestIdleCallback; uBlock Origin (and others) call it unconditionally.
@@ -192,7 +214,6 @@ const runtime = wrapAll({
     connectNative: () => { report("runtime.connectNative"); throw new Error("Native messaging is not supported by ReedBrowser yet"); },
     sendNativeMessage: () => { report("runtime.sendNativeMessage"); return Promise.reject(new Error("Native messaging is not supported by ReedBrowser yet")); },
     setUninstallURL: () => undefined,
-    reload: () => { report("runtime.reload"); },
 });
 // getURL and getManifest are synchronous in real WebExtensions; wrapAll() turned them into
 // promises, which made extensions like uBlock Origin die in start-up code such as
@@ -206,6 +227,17 @@ runtime.onInstalled = ev("runtime.onInstalled");
 runtime.onStartup = ev("runtime.onStartup");
 runtime.onUpdateAvailable = ev("runtime.onUpdateAvailable");
 runtime.onSuspend = ev("runtime.onSuspend");
+// Messages from other extensions and web pages (externally_connectable) are not delivered yet; the events exist so
+// add-ons that always register them (Proton Pass, Bitwarden) start normally.
+runtime.onMessageExternal = ev("runtime.onMessageExternal");
+runtime.onConnectExternal = ev("runtime.onConnectExternal");
+runtime.onSuspendCanceled = ev("runtime.onSuspendCanceled");
+runtime.onRestartRequired = ev("runtime.onRestartRequired");
+runtime.onPerformanceWarning = ev("runtime.onPerformanceWarning");
+runtime.requestUpdateCheck = () => Promise.resolve({ status: "no_update" });
+runtime.getBackgroundPage = () => Promise.resolve(isBg ? window : null);
+runtime.getContexts = () => Promise.resolve([]);
+runtime.reload = () => { post("runtime.reload").catch(() => {}); };
 runtime.OnInstalledReason = { INSTALL: "install", UPDATE: "update", BROWSER_UPDATE: "browser_update" };
 
 // ---- storage ---------------------------------------------------------------
@@ -227,6 +259,15 @@ const storage = {
     managed: wrapAll({ get: () => ({}) }),
     onChanged: ev("storage.onChanged"),
 };
+// Per-area StorageArea.onChanged(changes) (Firefox 101+; Bitwarden subscribes to storage.local.onChanged).
+for (const area of ["local", "sync", "session", "managed"]) storage[area].onChanged = new Ev("storage." + area + ".onChanged");
+{
+    const all = storage.onChanged, fireAll = all._fire.bind(all);
+    all._fire = (changes, area) => {
+        fireAll(changes, area);
+        if (storage[area] && storage[area].onChanged) storage[area].onChanged._fire(changes);
+    };
+}
 
 // ---- tabs / windows (background only; content scripts get errors from the host) ----
 const tabs = wrapAll({
@@ -279,7 +320,8 @@ const windows = wrapAll({
     update: () => winObj, remove: () => undefined,
     WINDOW_ID_NONE: -1, WINDOW_ID_CURRENT: -2,
 });
-for (const n of ["onFocusChanged", "onCreated", "onRemoved"]) windows[n] = inertEv("windows." + n);
+windows.onFocusChanged = ev("windows.onFocusChanged");  // one window: its id (1) or WINDOW_ID_NONE
+for (const n of ["onCreated", "onRemoved"]) windows[n] = inertEv("windows." + n);
 
 // ---- browser action (state is kept natively for the toolbar; no popup UI yet) ----
 function actionApi() {
@@ -630,9 +672,14 @@ const real = {
     runtime, storage, tabs, windows, alarms, i18n, permissions, webRequest, webNavigation, menus, contextMenus: menus,
     commands, privacy, management, cookies, scripting, contentScripts, declarativeNetRequest,
     notifications, downloads, bookmarks, history, search, sessions, idle,
-    extension: { getURL: runtime.getURL, inIncognitoContext: false, getBackgroundPage: () => (isBg ? window : null) },
+    extension: {
+        getURL: runtime.getURL, inIncognitoContext: false, getBackgroundPage: () => (isBg ? window : null),
+        getViews: () => [],  // extension pages live in separate web views here
+        // ReedBrowser has no "allow file:// access" or "run in private windows" switches for extensions
+        isAllowedFileSchemeAccess: cbify(() => false), isAllowedIncognitoAccess: cbify(() => false),
+        get lastError() { return runtime.lastError; },
+    },
     browserAction: actionApi(), action: actionApi(), pageAction: actionApi(),
-    dns: wrapAll({ resolve: () => { report("dns.resolve"); throw new Error("dns.resolve is not supported by ReedBrowser"); } }),
 };
 function unsupported(path) {
     return new Proxy(function () {}, {
@@ -645,8 +692,31 @@ function unsupported(path) {
         },
     });
 }
+// Namespaces ReedBrowser does not implement. Firefox only exposes a namespace when the extension asked for it
+// (permission or manifest key), and never exposes Chrome-only ones: extensions feature-detect with
+// `if (chrome.fontSettings)` / `if (browser.proxy)`, so an always-present stub would send them down a dead path
+// (Dark Reader's popup hung on fontSettings). Requested-but-missing namespaces get a stub that reports its use.
+// Unknown names return undefined, as in Firefox; bundlers probe `browser.default` / `__esModule`
+// (webextension-polyfill interop, used by Proton Pass and Bitwarden) and must not get a stub back.
+const declared = new Set((manifest.permissions || []).filter((x) => typeof x === "string"));
+const NAMESPACE_GATES = {
+    browserSettings: "browserSettings", captivePortal: "captivePortal", clipboard: "clipboardWrite",
+    contextualIdentities: "contextualIdentities", find: "find", geckoProfiler: "geckoProfiler", identity: "identity",
+    pkcs11: "pkcs11", proxy: "proxy", theme: "theme", topSites: "topSites", tabGroups: "tabGroups",
+    devtools: (m) => !!m.devtools_page, omnibox: (m) => !!m.omnibox, sidebarAction: (m) => !!m.sidebar_action,
+    userScripts: (m) => !!m.user_scripts || declared.has("userScripts"),
+};
+const gateOpen = (name) => {
+    const g = NAMESPACE_GATES[name];
+    return typeof g === "function" ? g(manifest) : g !== undefined && declared.has(g);
+};
 const api = new Proxy(real, {
-    get: (t, p) => (p in t ? t[p] : typeof p === "symbol" || p === "then" ? undefined : unsupported(String(p))),
+    get: (t, p) => {
+        if (p in t) return t[p];
+        if (typeof p === "string" && gateOpen(p)) return unsupported(p);
+        return undefined;
+    },
+    has: (t, p) => p in t || (typeof p === "string" && gateOpen(p)),
 });
 Object.defineProperty(self, "browser", { value: api, configurable: true, writable: true });
 Object.defineProperty(self, "chrome", { value: api, configurable: true, writable: true });

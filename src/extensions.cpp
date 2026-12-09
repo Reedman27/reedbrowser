@@ -20,6 +20,7 @@
 
 #include "dnr.hpp"
 #include "matchpattern.hpp"
+#include "urlutil.hpp"
 #include "ext/api_js.h"
 
 namespace fs = std::filesystem;
@@ -141,6 +142,7 @@ std::vector<char *> to_cstrv(std::vector<std::string> &v) {
 struct ContentScript {
     std::vector<std::string> matches, excludes, js, css;
     std::string run_at = "document_idle";
+    std::string world = "ISOLATED";  // "MAIN": runs in the page's own JS context, without extension APIs
     bool all_frames = false;
 };
 
@@ -209,6 +211,8 @@ struct MsgCtx {
     int tab_id;  // -1 for the background page
     WebKitWebView *view;
     bool page = false;  // popup / options page (privileged like the background, but can message it)
+    std::string frame;  // extension page inside a tab: key of its frame in the web-process module (webprocess/)
+    int frame_tab = -1; // ... and the tab it is in (sender.tab)
 };
 
 struct PortEnd { WebKitWebView *view = nullptr; std::string world; };
@@ -217,6 +221,7 @@ struct PortRec { PortEnd a, b; };
 struct ReplyHandle {
     WebKitScriptMessageReply *reply;
     JSCContext *jctx;
+    WebKitUserMessage *umsg = nullptr;  // set instead of reply/jctx for calls through the frame bridge
 };
 
 struct ExtensionManager::Impl {
@@ -247,6 +252,9 @@ struct ExtensionManager::Impl {
     bool dispatch_cookies(MsgCtx *c, const std::string &op, JsonObject *args, ReplyHandle *r);
     bool dispatch_extra(MsgCtx *c, const std::string &op, JsonObject *args, const std::string &sender_url, bool top, ReplyHandle *r);
     bool dispatch_more(MsgCtx *c, const std::string &op, JsonObject *args, ReplyHandle *r);  // ext_apis.inc
+    // extension pages inside tabs, bridged by the web-process module
+    std::map<std::string, std::unique_ptr<MsgCtx>> frame_ctxs;  // frame key -> context
+    bool on_frame_message(WebKitWebView *view, WebKitUserMessage *m);
     // blocking webRequest through the web-process module (webrequest.inc)
     GSocketService *wr_service = nullptr;
     std::string wr_socket_path;
@@ -445,6 +453,7 @@ bool ExtensionManager::Impl::load_manifest(Ext &e, std::string *err) {
             s.css = strings_of(o, "css");
             s.run_at = str_of(o, "run_at", "document_idle");
             s.all_frames = bool_of(o, "all_frames", false);
+            s.world = str_of(o, "world", "ISOLATED");
             e.scripts.push_back(std::move(s));
         }
     }
@@ -857,8 +866,10 @@ std::string ExtensionManager::Impl::polyfill(const Ext &e, const char *ctx) {
     bool bg = std::string(ctx) != "content";
     std::string cfg = "{\"ctx\":" + quote(ctx) + ",\"id\":" + quote(e.id) + ",\"uuid\":" + quote(e.uuid) + ",\"handler\":" + quote(e.handler) +
                       ",\"baseUrl\":" + quote("moz-extension://" + e.uuid + "/") + ",\"version\":" + quote(REEDBROWSER_EXT_VERSION) +
-                      ",\"manifest\":" + dump(e.manifest.n) + ",\"messages\":" + (bg ? e.messages_json : std::string("null")) + "}";
-    return "(function(__cfg){\n" + std::string(kReedApiJs) + "\n})(" + cfg + ");";
+                      ",\"debugWarn\":" + (g_getenv("REED_DEBUG_EXTENSIONS") ? "true" : "false") + ",\"manifest\":" + dump(e.manifest.n) + ",\"messages\":" + (bg ? e.messages_json : std::string("null")) + "}";
+    // The sourceURL makes errors thrown inside this injected script readable (same origin as the extension's pages)
+    // instead of the sanitized "Script error." WebKit reports for anonymous user scripts.
+    return "(function(__cfg){\n" + std::string(kReedApiJs) + "\n})(" + cfg + ");\n//# sourceURL=moz-extension://" + e.uuid + "/__reedbrowser_api.js\n";
 }
 
 void ExtensionManager::Impl::run_js(WebKitWebView *view, const std::string &world, const std::string &body, const std::string &param,
@@ -890,6 +901,9 @@ void ExtensionManager::Impl::fire(Ext &e, const std::string &name, const std::st
     // A background page that is still loading has no listeners yet: queue the event (as Firefox does) instead of
     // running it against a half-loaded document, where it would be lost.
     else if (e.bg) e.waiting.push_back([this, &e, body, args_json]() { if (e.bg) run_js(e.bg, "", body, args_json, nullptr); });
+    // Every extension context gets events, like Firefox: popup / options pages and extension frames in tabs.
+    for (WebKitWebView *v : e.page_views) run_js(v, "", body, args_json, nullptr);
+    for (auto &[key, fc] : frame_ctxs) if (fc->ext == &e) deliver_to(e, PortEnd{fc->view, "@frame:" + key}, body, args_json);
     if (!to_tabs) return;
     for (auto &[view, info] : views)
         if (std::find(info.attached.begin(), info.attached.end(), &e) != info.attached.end())
@@ -917,6 +931,12 @@ void ExtensionManager::Impl::fire_all(const std::string &name, const std::string
 }
 
 void ExtensionManager::Impl::respond(ReplyHandle *r, const std::string &envelope) {
+    if (r->umsg) {
+        webkit_user_message_send_reply(r->umsg, webkit_user_message_new("reed-ext-reply", g_variant_new_string(envelope.c_str())));
+        g_object_unref(r->umsg);
+        delete r;
+        return;
+    }
     JSCValue *v = jsc_value_new_from_json(r->jctx, envelope.c_str());
     if (v) { webkit_script_message_reply_return_value(r->reply, v); g_object_unref(v); }
     else webkit_script_message_reply_return_error_message(r->reply, "bad reply");
@@ -937,9 +957,12 @@ std::string ExtensionManager::Impl::tab_json(const TabInfo &t, const Ext *viewer
 }
 
 std::string ExtensionManager::Impl::sender_json(MsgCtx *c, const std::string &url, bool top) {
-    std::string s = "{\"id\":" + quote(c->ext->id) + ",\"url\":" + quote(url) + ",\"frameId\":" + (top ? "0" : "1");
-    if (c->tab_id >= 0 && host.list_tabs)
-        for (auto &t : host.list_tabs()) if (t.id == c->tab_id) s += ",\"tab\":" + tab_json(t);
+    std::string origin = urlutil::origin_of(url);  // MessageSender.origin (Firefox 126+); Bitwarden requires it
+    std::string s = "{\"id\":" + quote(c->ext->id) + ",\"url\":" + quote(url) + ",\"origin\":" + quote(origin.empty() ? "null" : origin) +
+                    ",\"frameId\":" + (top ? "0" : "1");
+    int tab = c->tab_id >= 0 ? c->tab_id : c->frame_tab;
+    if (tab >= 0 && host.list_tabs)
+        for (auto &t : host.list_tabs()) if (t.id == tab) s += ",\"tab\":" + tab_json(t);
     return s + "}";
 }
 
@@ -1053,6 +1076,8 @@ static bool matches_filter(ExtensionManager::TabInfo &t, JsonObject *q) {
 void ExtensionManager::Impl::dispatch(MsgCtx *c, const std::string &op, JsonObject *args, const std::string &sender_url, bool top, ReplyHandle *r) {
     Ext &e = *c->ext;
     bool is_bg = c->tab_id < 0;
+    static const bool debug_ops = g_getenv("REED_DEBUG_EXTENSIONS") != nullptr;  // every API call, for porting add-ons
+    if (debug_ops && op != "log") g_message("[extension %s] %s%s", e.name.c_str(), op.c_str(), c->page ? " (page)" : c->tab_id >= 0 ? " (content)" : "");
     if (op == "log") { g_message("[extension %s] %s", e.name.c_str(), str_of(args, "msg").c_str()); respond_ok(r, "null"); return; }
     {   // API permissions: every namespace that needs a manifest permission is checked here, in one place
         struct Need { const char *prefix; std::vector<const char *> any_of; };
@@ -1089,18 +1114,16 @@ void ExtensionManager::Impl::dispatch(MsgCtx *c, const std::string &op, JsonObje
             return;
         }
         if (!e.bg) { respond_ok(r, "{\"noReceiver\":true}"); return; }
-        if (!e.bg_ready) {
-            std::string args_copy = "{}";
-            if (args) { Json tmp(json_node_alloc()); json_node_init_object(tmp.n, args); args_copy = dump(tmp.n); }
-            e.waiting.push_back([this, c, op, args_copy, sender_url, top, r]() {
-                Json a = parse(args_copy);
-                dispatch(c, op, a.obj(), sender_url, top, r);
-            });
-            return;
-        }
+        // Build everything from `c` now: the sender's context (a tab, a frame) may be gone by the time a
+        // background page that is still starting can take the message.
         std::string payload = "[" + dump(member(args, "message")) + "," + sender_json(c, sender_url, top) + "]";
-        run_js(e.bg, "", "const a = JSON.parse(p); return await window.__reedDeliver(a[0], a[1]);", payload,
-               [this, r](bool ok, const std::string &j) { if (ok) respond_ok(r, j); else respond_ok(r, "{\"noReceiver\":true}"); });
+        Ext *ep = &e;
+        auto deliver = [this, ep, payload, r]() {
+            if (!ep->bg) { respond_ok(r, "{\"noReceiver\":true}"); return; }
+            run_js(ep->bg, "", "const a = JSON.parse(p); return await window.__reedDeliver(a[0], a[1]);", payload,
+                   [this, r](bool ok, const std::string &j) { if (ok) respond_ok(r, j); else respond_ok(r, "{\"noReceiver\":true}"); });
+        };
+        if (!e.bg_ready) e.waiting.push_back(deliver); else deliver();
         return;
     }
     if (op == "action.set") {
@@ -1188,6 +1211,40 @@ void ExtensionManager::Impl::dispatch(MsgCtx *c, const std::string &op, JsonObje
     respond_err(r, "unsupported operation " + op);
 }
 
+// A call from an extension page inside a tab, relayed by the web-process module (see webprocess/).
+// The frame URL and key come from the module, not from the page's script.
+bool ExtensionManager::Impl::on_frame_message(WebKitWebView *view, WebKitUserMessage *m) {
+    if (g_strcmp0(webkit_user_message_get_name(m), "reed-ext-call") != 0) return false;
+    auto fail = [m](const std::string &msg) {
+        webkit_user_message_send_reply(m, webkit_user_message_new("reed-ext-reply",
+            g_variant_new_string(("{\"ok\":false,\"error\":" + quote(msg) + "}").c_str())));
+    };
+    GVariant *v = webkit_user_message_get_parameters(m);
+    if (!v || !g_variant_is_of_type(v, G_VARIANT_TYPE("(sss)"))) { fail("malformed message"); return true; }
+    const char *key, *url, *json;
+    g_variant_get(v, "(&s&s&s)", &key, &url, &json);
+    auto vit = views.find(view);
+    if (vit == views.end()) { fail("Extension is not running"); return true; }
+    std::string host;
+    if (GUri *u = g_uri_parse(url, G_URI_FLAGS_NONE, nullptr)) { if (g_uri_get_host(u)) host = g_uri_get_host(u); g_uri_unref(u); }
+    Ext *e = by_uuid(host);
+    if (!e || !e->enabled || e->removed) { fail("Extension is not running"); return true; }
+    auto &slot = frame_ctxs[key];
+    if (slot && (slot->view != view || slot->ext != e)) { fail("frame mismatch"); return true; }
+    if (!slot) {
+        slot.reset(new MsgCtx{this, e, -1, view, true});
+        slot->frame = key;
+    }
+    slot->frame_tab = vit->second.tab_id;
+    auto *r = new ReplyHandle{nullptr, nullptr, WEBKIT_USER_MESSAGE(g_object_ref(m))};
+    Json msg = parse(json);
+    JsonObject *o = msg.obj();
+    if (!o) { respond_err(r, "malformed message"); return true; }
+    JsonObject *args = member(o, "args") && JSON_NODE_HOLDS_OBJECT(member(o, "args")) ? json_node_get_object(member(o, "args")) : nullptr;
+    dispatch(slot.get(), str_of(o, "op"), args, url, bool_of(o, "top", true), r);
+    return true;
+}
+
 void ExtensionManager::Impl::on_message(MsgCtx *c, JSCValue *value, WebKitScriptMessageReply *reply) {
     if (c->ext->removed || !c->ext->enabled) {  // disabled/uninstalled while a page still had the bridge
         webkit_script_message_reply_return_error_message(reply, "Extension is not running");
@@ -1224,6 +1281,7 @@ void ExtensionManager::Impl::start_background(Ext &e) {
     webkit_user_script_unref(us);
 
     WebKitSettings *settings = webkit_settings_new();
+    webkit_settings_set_user_agent(settings, urlutil::firefox_user_agent());  // extension pages identify as Firefox
     webkit_settings_set_enable_javascript(settings, TRUE);
     e.bg = WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW, "network-session", session, "settings", settings, "user-content-manager", e.bg_ucm, nullptr));
     g_object_unref(settings);
@@ -1296,6 +1354,7 @@ WebKitWebView *ExtensionManager::Impl::make_page_view(Ext &e, const char *ctx) {
     webkit_user_content_manager_add_script(ucm, us);
     webkit_user_script_unref(us);
     WebKitSettings *settings = webkit_settings_new();
+    webkit_settings_set_user_agent(settings, urlutil::firefox_user_agent());  // extension pages identify as Firefox
     webkit_settings_set_enable_javascript(settings, TRUE);
     WebKitWebView *view = WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW, "network-session", session, "settings", settings, "user-content-manager", ucm, nullptr));
     g_object_unref(settings);
@@ -1341,12 +1400,18 @@ WebKitWebView *ExtensionManager::Impl::make_page_view(Ext &e, const char *ctx) {
 }
 
 PortEnd ExtensionManager::Impl::end_of(MsgCtx *c) {
+    if (!c->frame.empty()) return PortEnd{c->view, "@frame:" + c->frame};
     return PortEnd{c->view ? c->view : c->ext->bg, c->tab_id >= 0 ? "reed-ext-" + c->ext->uuid : std::string()};
 }
 
 void ExtensionManager::Impl::deliver_to(Ext &e, const PortEnd &to, const std::string &body, const std::string &param) {
     if (!to.view) return;
     WebKitWebView *view = to.view; std::string world = to.world;
+    if (world.rfind("@frame:", 0) == 0) {  // a frame bridged by the web-process module
+        webkit_web_view_send_message_to_page(view, webkit_user_message_new("reed-ext-push",
+            g_variant_new("(sss)", world.c_str() + 7, body.c_str(), param.c_str())), nullptr, nullptr, nullptr);
+        return;
+    }
     auto go = [this, view, world, body, param]() { run_js(view, world, body, param, nullptr); };
     if (view == e.bg && !e.bg_ready) e.waiting.push_back(go); else go();
 }
@@ -1799,6 +1864,17 @@ bool ExtensionManager::Impl::dispatch_extra(MsgCtx *c, const std::string &op, Js
     }
     if (c->tab_id >= 0) return false;  // everything below is for the background page and extension pages
 
+    // ---- runtime.reload: restart on idle, the calling page is torn down by it
+    if (op == "runtime.reload") {
+        respond_ok(r, "null");
+        struct R { Impl *d; std::string uuid; };
+        g_idle_add_full(G_PRIORITY_DEFAULT, +[](gpointer p) -> gboolean {
+            auto *x = static_cast<R *>(p);
+            if (Ext *ex = x->d->by_uuid(x->uuid); ex && ex->enabled) { x->d->unload(*ex); x->d->activate(*ex); }
+            return G_SOURCE_REMOVE;
+        }, new R{this, e.uuid}, +[](gpointer p) { delete static_cast<R *>(p); });
+        return true;
+    }
     // ---- options page
     if (op == "runtime.openOptionsPage") {
         if (e.options_page.empty() || !on_open_options) { respond_err(r, "This extension has no options page"); return true; }
@@ -1829,9 +1905,23 @@ bool ExtensionManager::Impl::dispatch_extra(MsgCtx *c, const std::string &op, Js
             body = "return (0, eval)(p);"; param = src;
         }
         bool scripting = op == "scripting.executeScript";
-        run_js(view, main_world ? "" : world, body, param, [this, r, scripting](bool ok, const std::string &j) {
+        auto finish = [this, r, scripting](bool ok, const std::string &j) {
             if (!ok) { respond_err(r, j); return; }
             respond_ok(r, scripting ? "[{\"frameId\":0,\"result\":" + j + "}]" : "[" + j + "]");
+        };
+        if (main_world) { run_js(view, "", body, param, finish); return true; }
+        // Firefox gives injected scripts the content-script API even where no manifest content script ran
+        // (about:blank, a page that loaded before the extension started). Add it on demand, then retry once.
+        static const char *kNeedApi = "\"__reed_need_api__\"";
+        std::string guarded = "if (typeof browser === \"undefined\") return " + std::string(kNeedApi) + ";\n" + body;
+        std::string api = polyfill(e, "content");
+        run_js(view, world, guarded, param, [this, view, world, body, param, api, finish](bool ok, const std::string &j) {
+            if (!ok || j != kNeedApi) { finish(ok, j); return; }
+            g_object_ref(view);
+            run_js(view, world, "(0, eval)(p); return null;", api, [this, view, world, body, param, finish](bool, const std::string &) {
+                run_js(view, world, body, param, finish);
+                g_object_unref(view);
+            });
         });
         return true;
     }
@@ -2120,7 +2210,8 @@ void ExtensionManager::start() {
 bool ExtensionManager::Impl::attach_ext(Ext &e, WebKitWebView *view, ViewInfo &info) {
     WebKitUserContentManager *ucm = info.ucm;
     int tab_id = info.tab_id;
-    bool wants_api = !e.scripts.empty() || !e.registered.empty() || e.has_permission("scripting") || e.has_permission("contentScripts");
+    bool wants_api = !e.scripts.empty() || !e.registered.empty() || e.has_permission("scripting") || e.has_permission("contentScripts") ||
+                     member(e.manifest.obj(), "web_accessible_resources");
     if (!e.enabled || e.removed || !wants_api || info.added.count(&e)) return false;
     Added &ad = info.added[&e];
     std::string world = "reed-ext-" + e.uuid;
@@ -2134,6 +2225,15 @@ bool ExtensionManager::Impl::attach_ext(Ext &e, WebKitWebView *view, ViewInfo &i
             return TRUE;
         }), ctx, +[](gpointer d, GClosure *) { delete static_cast<MsgCtx *>(d); }, GConnectFlags(0));
 
+    {   // the extension's own pages inside this tab (iframes, or a tab showing one): full page API through the frame bridge
+        std::string own = "moz-extension://" + e.uuid + "/*";
+        const char *allow[] = {own.c_str(), nullptr};
+        std::string api = polyfill(e, "frame");
+        WebKitUserScript *fs = webkit_user_script_new(api.c_str(), WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
+            WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, allow, nullptr);
+        webkit_user_content_manager_add_script(ucm, fs);
+        ad.scripts.push_back(fs);
+    }
     std::vector<std::string> all;
     for (auto &s : e.scripts) for (auto &m : s.matches) convert_pattern(m, all);
     for (auto &g : e.registered) for (auto &m : g.matches) convert_pattern(m, all);
@@ -2164,7 +2264,9 @@ bool ExtensionManager::Impl::attach_ext(Ext &e, WebKitWebView *view, ViewInfo &i
             for (auto &js : s.js) code += "\n// ---- " + js + "\n" + read_ext_file(e, js) + "\n;\n";
             if (code.empty()) continue;
             auto when = s.run_at == "document_start" ? WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START : WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END;
-            WebKitUserScript *us = webkit_user_script_new_for_world(code.c_str(), frames, when, world.c_str(), av.data(), block.empty() ? nullptr : bv.data());
+            WebKitUserScript *us = s.world == "MAIN"
+                ? webkit_user_script_new(code.c_str(), frames, when, av.data(), block.empty() ? nullptr : bv.data())
+                : webkit_user_script_new_for_world(code.c_str(), frames, when, world.c_str(), av.data(), block.empty() ? nullptr : bv.data());
             webkit_user_content_manager_add_script(ucm, us);
             ad.scripts.push_back(us);
         }
@@ -2211,6 +2313,7 @@ void ExtensionManager::Impl::unload(Ext &e) {
     if (e.bg_ucm) { g_object_unref(e.bg_ucm); e.bg_ucm = nullptr; }
     e.bg_started = false; e.bg_ready = false; e.webreq_listening = false;
     if (!e.wr_patterns.empty()) { e.wr_patterns.clear(); wr_broadcast(); }
+    for (auto f = frame_ctxs.begin(); f != frame_ctxs.end();) f = f->second->ext == &e ? frame_ctxs.erase(f) : std::next(f);
     e.waiting.clear();
     // 3. take scripts, styles, handlers and network rules out of every open tab
     ++e.dnr_generation;  // a rules save still in flight must not re-add the filter
@@ -2236,6 +2339,10 @@ void ExtensionManager::attach_view(WebKitWebView *view, WebKitUserContentManager
     for (auto &up : d_->exts) if (up->enabled && up->dnr_filter) webkit_user_content_manager_add_filter(ucm, up->dnr_filter);
     g_object_set_data(G_OBJECT(view), "reed-tab-id", GINT_TO_POINTER(tab_id));
     g_signal_connect(view, "resource-load-started", G_CALLBACK(on_resource_started), d_.get());
+    gboolean (*on_user_msg)(WebKitWebView *, WebKitUserMessage *, gpointer) = [](WebKitWebView *v, WebKitUserMessage *m, gpointer ud) -> gboolean {
+        return static_cast<Impl *>(ud)->on_frame_message(v, m);
+    };
+    g_signal_connect(view, "user-message-received", G_CALLBACK(on_user_msg), d_.get());
     d_->views[view] = std::move(info);
     d_->tab_views[tab_id] = view;
 }
@@ -2250,6 +2357,7 @@ void ExtensionManager::detach_view(WebKitWebView *view) {
         for (auto *ss : ad.sheets) webkit_user_style_sheet_unref(ss);
     }
     d_->views.erase(it);
+    for (auto f = d_->frame_ctxs.begin(); f != d_->frame_ctxs.end();) f = f->second->view == view ? d_->frame_ctxs.erase(f) : std::next(f);
     d_->drop_ports_for(view);
 }
 
@@ -2266,6 +2374,7 @@ void ExtensionManager::tab_removed(int id) {
     for (auto &e : d_->exts) e->active_tab_grants.erase(id);
     d_->fire_all("tabs.onRemoved", "[" + std::to_string(id) + ",{\"windowId\":1,\"isWindowClosing\":false}]");
 }
+void ExtensionManager::window_focus(bool focused) { d_->fire_all("windows.onFocusChanged", focused ? "[1]" : "[-1]"); }
 void ExtensionManager::tab_activated(int id) { d_->fire_all("tabs.onActivated", "[{\"tabId\":" + std::to_string(id) + ",\"windowId\":1}]"); }
 // webNavigation events carry URLs: only for extensions with the "webNavigation" permission and host access to that URL.
 static void fire_nav(ExtensionManager::Impl *d, const char *name, int id, const std::string &url, const std::string &extra) {

@@ -35,7 +35,8 @@ struct Lists {
     std::map<std::string, std::set<std::string>> hide_by_domain; // domain -> selectors
     std::set<std::string> hide_generic;
     std::map<std::string, std::set<std::string>> hide_exceptions; // selector -> domains where it is NOT applied ("" = everywhere)
-    std::set<std::string> elemhide_off;                          // domains with $elemhide / $generichide exceptions
+    std::set<std::string> elemhide_off;                          // domains with $elemhide exceptions (no cosmetics at all)
+    std::set<std::string> generichide_off;                       // domains with $generichide exceptions (site-specific rules still apply)
     Stats st;
 };
 
@@ -87,28 +88,53 @@ inline const char *abp_type(const std::string &t) {
     return nullptr;
 }
 
-inline std::string host_of_anchor(const std::string &f) {  // "||example.com^" -> example.com
-    if (!starts(f, "||")) return "";
+// "||example.com^", "|https://example.com/", "://localhost:" -> the host; "" when the pattern does not
+// pin one exact host (e.g. "://192.168.$generichide", a prefix of many addresses).
+inline std::string host_of_anchor(const std::string &f) {
+    size_t i;
+    if (starts(f, "||")) i = 2;
+    else if (starts(f, "|http://")) i = 8;
+    else if (starts(f, "|https://")) i = 9;
+    else if (starts(f, "://")) i = 3;
+    else return "";
     std::string h;
-    for (size_t i = 2; i < f.size(); ++i) {
+    bool ended = false;
+    for (; i < f.size(); ++i) {
         char c = f[i];
-        if (c == '^' || c == '/' || c == '|') break;
+        if (c == '^' || c == '/' || c == '|' || c == ':') { ended = true; break; }
         if (!(isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '-')) return "";
         h += c;
     }
+    if (h.empty() || h.back() == '.' || h.front() == '.') return "";
+    if (!ended && !starts(f, "||")) {
+        // "://127.0.0.1" with nothing after: only a whole IPv4 address is unambiguous
+        int dots = 0; for (char c : h) { if (c == '.') ++dots; else if (!isdigit(static_cast<unsigned char>(c))) return ""; }
+        if (dots != 3) return "";
+    }
     return h;
+}
+
+// Entity ("example.*") and regex ("/re/") domains have no WebKit equivalent.
+inline bool domain_expressible(const std::string &d) {
+    return !d.empty() && d.find('*') == std::string::npos && d.find('/') == std::string::npos;
 }
 
 inline void parse_cosmetic(const std::string &line, size_t pos, size_t sep_len, bool exception, Lists &L) {
     std::string domains = line.substr(0, pos), sel = trim(line.substr(pos + sep_len));
     if (!selector_ok(sel)) { L.st.skipped_cosmetic++; return; }
     std::vector<std::string> inc, exc;
+    bool dropped_inc = false;
     if (!domains.empty())
         for (auto &d : split(domains, ',')) {
             d = dnr::lower(trim(d));
-            if (d.empty() || d.find('*') != std::string::npos || d.find('/') != std::string::npos) continue;
-            (d[0] == '~' ? exc : inc).push_back(d[0] == '~' ? d.substr(1) : d);
+            bool neg = !d.empty() && d[0] == '~';
+            std::string name = neg ? d.substr(1) : d;
+            if (!domain_expressible(name)) { if (!neg && !d.empty()) dropped_inc = true; continue; }
+            (neg ? exc : inc).push_back(name);
         }
+    // "uploadrar.*##p" must not turn into a generic "##p" (hiding every paragraph on the web) just
+    // because its only domains cannot be expressed: drop the rule instead.
+    if (inc.empty() && dropped_inc) { L.st.skipped_cosmetic++; return; }
     if (exception) {
         L.st.exceptions++;
         if (inc.empty()) L.hide_exceptions[sel].insert("");
@@ -160,7 +186,7 @@ inline void parse_line(std::string line, Lists &L) {
     r.type = exception ? "allow" : "block";
     r.priority = 1;
     if (regex) r.regex_filter = pattern; else r.url_filter = pattern;
-    bool badfilter = false, document = false, elemhide = false, generichide = false;
+    bool badfilter = false, document = false, elemhide = false, generichide = false, dropped_inc = false;
     std::vector<std::string> inc_dom, exc_dom;
     for (auto &o : split(opts, ',')) {
         std::string opt = dnr::lower(trim(o));
@@ -177,20 +203,27 @@ inline void parse_line(std::string line, Lists &L) {
         else if (name == "elemhide" || name == "ehide") elemhide = true;
         else if (name == "generichide" || name == "ghide") generichide = true;
         else if (name == "domain" || name == "from") {
-            for (auto &d : split(val, '|')) { if (d.empty()) continue; if (d[0] == '~') exc_dom.push_back(d.substr(1)); else inc_dom.push_back(d); }
+            for (auto &d : split(val, '|')) {
+                if (d.empty()) continue;
+                bool n = d[0] == '~';
+                std::string name = n ? d.substr(1) : d;
+                if (!domain_expressible(name)) { if (!n) dropped_inc = true; continue; }
+                (n ? exc_dom : inc_dom).push_back(name);
+            }
         } else if (const char *t = abp_type(name)) {
             if (std::string(t) == "main_frame" && !neg) document = true;
             (neg ? r.excl_res_types : r.res_types).push_back(t);
         } else { L.st.skipped_option++; return; }  // redirect, removeparam, csp, popup, header, denyallow, ...
     }
     if (!inc_dom.empty() && !exc_dom.empty()) { L.st.skipped_option++; return; }  // WebKit cannot express both
+    if (inc_dom.empty() && dropped_inc) { L.st.skipped_option++; return; }        // only entity/regex domains: never widen to all sites
     r.initiator = inc_dom; r.excl_initiator = exc_dom;
 
     if (badfilter) { L.bad.insert(dnr::lower(line.substr(0, line.find("$badfilter") == std::string::npos ? line.size() : line.find("$badfilter")))); return; }
 
     if (exception && (elemhide || generichide)) {  // @@||site.com^$elemhide : stop cosmetic filtering there
         std::string h = host_of_anchor(pattern);
-        if (!h.empty()) L.elemhide_off.insert(dnr::lower(h));
+        if (!h.empty()) (elemhide ? L.elemhide_off : L.generichide_off).insert(dnr::lower(h));
         return;
     }
     if (exception && document) {  // @@||site.com^$document : disable blocking on that site
@@ -265,6 +298,7 @@ inline std::vector<std::string> to_webkit_chunks(Lists &L, size_t max_rules = 40
         groups[key].push_back(sel);
     }
     std::vector<std::string> off(L.elemhide_off.begin(), L.elemhide_off.end());
+    off.insert(off.end(), L.generichide_off.begin(), L.generichide_off.end());
     for (auto &[key, sels] : groups) {
         std::vector<std::string> unless = split(key, ','); unless.pop_back();
         unless.insert(unless.end(), off.begin(), off.end());

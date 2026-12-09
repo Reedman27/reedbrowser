@@ -56,4 +56,38 @@ inline bool matches(const std::string &pattern, const std::string &url) {
     return glob(ppath.c_str(), path.c_str());
 }
 
+// Does holding pattern `held` grant everything pattern `asked` covers? (permissions.contains / request with
+// origins: "https://*/*" contains "https://account.proton.me/*".)
+inline bool covers(const std::string &held, const std::string &asked) {
+    if (held == asked) return true;
+    auto split = [](const std::string &p, std::string &scheme, std::string &host, std::string &path) {
+        auto sep = p.find("://");
+        if (sep == std::string::npos) return false;
+        scheme = p.substr(0, sep);
+        std::string rest = p.substr(sep + 3);
+        auto slash = rest.find('/');
+        if (slash == std::string::npos) return false;
+        host = rest.substr(0, slash);
+        path = rest.substr(slash);
+        for (auto &c : host) c = static_cast<char>(g_ascii_tolower(c));
+        if (auto colon = host.rfind(':'); colon != std::string::npos && host.find(']') == std::string::npos) host = host.substr(0, colon);
+        return true;
+    };
+    std::string as, ah, ap;
+    if (asked == "<all_urls>") return false;  // only <all_urls> itself (handled above) covers <all_urls>
+    if (!split(asked, as, ah, ap)) return false;
+    const bool asked_web = as == "http" || as == "https" || as == "ws" || as == "wss" || as == "*";
+    if (held == "<all_urls>") return asked_web || as == "ftp" || as == "file";
+    std::string hs, hh, hp;
+    if (!split(held, hs, hh, hp)) return false;
+    if (hs == "*") { if (!asked_web) return false; }
+    else if (hs != as) return false;
+    if (hh == "*") { /* any host */ }
+    else if (hh.rfind("*.", 0) == 0) {
+        std::string base = hh.substr(2), h = ah.rfind("*.", 0) == 0 ? ah.substr(2) : ah;
+        if (!(h == base || (h.size() > base.size() && h.compare(h.size() - base.size() - 1, base.size() + 1, "." + base) == 0))) return false;
+    } else if (hh != ah) return false;
+    return glob(hp.c_str(), ap.c_str());
+}
+
 }  // namespace matchpattern

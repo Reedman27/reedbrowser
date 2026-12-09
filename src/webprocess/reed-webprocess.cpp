@@ -21,6 +21,7 @@
 #include <json-glib/json-glib.h>
 
 #include <cerrno>
+#include <map>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -219,8 +220,106 @@ gboolean on_user_message(WebKitWebProcessExtension *, WebKitUserMessage *m, gpoi
     return TRUE;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Extension pages inside web pages (Proton Pass's autofill dropdown, Bitwarden's overlay: an
+// <iframe src="moz-extension://<uuid>/..."> added by a content script). Such a frame is a full
+// extension page and needs browser.*, but the tab's script-message handlers live in the page's
+// worlds, where the website could reach them. So the bridge is created here, only in frames whose
+// URL is moz-extension://: __reedFrameSend(json, callback) forwards a call to the UI process as a
+// WebKitUserMessage stamped with the frame's URL and key, and the UI pushes events/port messages
+// back with "reed-ext-push". The website cannot touch a cross-origin frame's globals.
+
+struct FrameRec { WebKitWebPage *page; WebKitFrame *frame; std::string key, url; };
+std::map<std::string, FrameRec> g_frames;  // key -> frame
+unsigned g_frame_seq = 0;
+
+struct CallCtx { JSCValue *callback; };
+
+void on_frame_reply(GObject *src, GAsyncResult *res, gpointer ud) {
+    auto *c = static_cast<CallCtx *>(ud);
+    GError *err = nullptr;
+    WebKitUserMessage *reply = webkit_web_page_send_message_to_view_finish(WEBKIT_WEB_PAGE(src), res, &err);
+    std::string env = "{\"ok\":false,\"error\":\"extension bridge error\"}";
+    if (reply) {
+        GVariant *v = webkit_user_message_get_parameters(reply);
+        if (v && g_variant_is_of_type(v, G_VARIANT_TYPE_STRING)) env = g_variant_get_string(v, nullptr);
+        g_object_unref(reply);
+    }
+    if (err) g_error_free(err);
+    JSCValue *r = jsc_value_function_call(c->callback, G_TYPE_STRING, env.c_str(), G_TYPE_NONE);
+    if (r) g_object_unref(r);
+    g_object_unref(c->callback);
+    delete c;
+}
+
+void frame_gone(gpointer key, GObject *) {
+    auto *k = static_cast<std::string *>(key);
+    g_frames.erase(*k);
+    delete k;
+}
+
+// "moz-extension://<uuid>/..." prefix match on the scheme + host of `issued`.
+bool same_ext_origin(const char *now, const std::string &issued) {
+    if (!now || !g_str_has_prefix(now, "moz-extension://")) return false;
+    size_t slash = issued.find('/', strlen("moz-extension://"));
+    std::string origin = issued.substr(0, slash == std::string::npos ? issued.size() : slash + 1);
+    return g_str_has_prefix(now, origin.c_str());
+}
+
+void on_window_object_cleared(WebKitScriptWorld *world, WebKitWebPage *page, WebKitFrame *frame, gpointer) {
+    const char *uri = webkit_frame_get_uri(frame);
+    // A WebKitFrame outlives navigations: whatever document it held before is gone, and so is its key. Without
+    // this an extension iframe navigated to a website would keep receiving the extension's events (in the
+    // website's JS context).
+    for (auto it = g_frames.begin(); it != g_frames.end();) it = it->second.frame == frame ? g_frames.erase(it) : std::next(it);
+    // Sub-frames inside websites, and extension pages opened as a tab (tabs.create({url: runtime.getURL(...)})).
+    // Popup/options views also get the function but never use it: their API talks to their own handler.
+    if (!uri || !g_str_has_prefix(uri, "moz-extension://")) return;
+    std::string key = std::to_string(webkit_web_page_get_id(page)) + "/" + std::to_string(++g_frame_seq);
+    g_frames[key] = FrameRec{page, frame, key, uri};
+    g_object_weak_ref(G_OBJECT(frame), frame_gone, new std::string(key));
+    JSCContext *ctx = webkit_frame_get_js_context_for_script_world(frame, world);
+    struct Bound { WebKitWebPage *page; std::string key, url; };
+    auto *b = new Bound{page, key, uri};
+    JSCValue *fn = jsc_value_new_function(ctx, "__reedFrameSend", G_CALLBACK(+[](const char *json, JSCValue *cb, gpointer ud) {
+        auto *bd = static_cast<Bound *>(ud);
+        if (!json || !jsc_value_is_function(cb)) return;
+        auto *c = new CallCtx{JSC_VALUE(g_object_ref(cb))};
+        webkit_web_page_send_message_to_view(bd->page,
+            webkit_user_message_new("reed-ext-call", g_variant_new("(sss)", bd->key.c_str(), bd->url.c_str(), json)),
+            nullptr, on_frame_reply, c);
+    }), b, +[](gpointer p) { delete static_cast<Bound *>(p); }, G_TYPE_NONE, 2, G_TYPE_STRING, JSC_TYPE_VALUE);
+    jsc_context_set_value(ctx, "__reedFrameSend", fn);
+    g_object_unref(fn);
+    g_object_unref(ctx);
+}
+
+// UI -> frame: run `async function(p){ body }` with param in the frame identified by key.
+gboolean on_page_message(WebKitWebPage *page, WebKitUserMessage *m, gpointer) {
+    if (g_strcmp0(webkit_user_message_get_name(m), "reed-ext-push") != 0) return FALSE;
+    GVariant *v = webkit_user_message_get_parameters(m);
+    if (!v || !g_variant_is_of_type(v, G_VARIANT_TYPE("(sss)"))) return TRUE;
+    const char *key, *body, *param;
+    g_variant_get(v, "(&s&s&s)", &key, &body, &param);
+    auto it = g_frames.find(key);
+    if (it == g_frames.end() || it->second.page != page) return TRUE;
+    // Belt and braces: only ever evaluate in a document of the extension origin the key was issued for.
+    if (!same_ext_origin(webkit_frame_get_uri(it->second.frame), it->second.url)) { g_frames.erase(it); return TRUE; }
+    JSCContext *ctx = webkit_frame_get_js_context(it->second.frame);
+    std::string src = std::string("(async function(p){") + body + "\n})";
+    JSCValue *f = jsc_context_evaluate(ctx, src.c_str(), -1);
+    if (f && jsc_value_is_function(f)) {
+        JSCValue *r = jsc_value_function_call(f, G_TYPE_STRING, param, G_TYPE_NONE);
+        if (r) g_object_unref(r);
+    }
+    if (f) g_object_unref(f);
+    g_object_unref(ctx);
+    return TRUE;
+}
+
 void on_page_created(WebKitWebProcessExtension *, WebKitWebPage *page, gpointer) {
     g_signal_connect(page, "send-request", G_CALLBACK(on_send_request), nullptr);
+    g_signal_connect(page, "user-message-received", G_CALLBACK(on_page_message), nullptr);
 }
 
 } // namespace
@@ -233,5 +332,6 @@ extern "C" G_MODULE_EXPORT void webkit_web_process_extension_initialize_with_use
         set_filters(filters);
     }
     g_signal_connect(ext, "page-created", G_CALLBACK(on_page_created), nullptr);
+    g_signal_connect(webkit_script_world_get_default(), "window-object-cleared", G_CALLBACK(on_window_object_cleared), nullptr);
     g_signal_connect(ext, "user-message-received", G_CALLBACK(on_user_message), nullptr);
 }

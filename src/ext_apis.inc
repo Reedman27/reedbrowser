@@ -164,7 +164,13 @@ bool ExtensionManager::Impl::dispatch_more(MsgCtx *c, const std::string &op, Jso
         for (auto &p : strings_of(m, "optional_permissions")) optional.insert(p);
         for (auto &p : strings_of(m, "optional_host_permissions")) optional.insert(p);
         auto is_origin = [](const std::string &p) { return p == "<all_urls>" || p.find("://") != std::string::npos; };
-        auto have = [&](const std::string &p) { return required.count(p) || e.granted.count(p) || (is_origin(p) && (required.count("<all_urls>") || e.granted.count("<all_urls>"))); };
+        auto have = [&](const std::string &p) {
+            if (required.count(p) || e.granted.count(p)) return true;
+            if (!is_origin(p)) return false;
+            for (const auto *set : {&required, &e.granted})  // an origin is held if any held host pattern covers it
+                for (auto &h : *set) if (is_origin(h) && matchpattern::covers(h, p)) return true;
+            return false;
+        };
         JsonObject *q = json_node_get_object(member(args, "p"));
         std::vector<std::string> asked = json_strings(q ? member(q, "permissions") : nullptr);
         for (auto &o : json_strings(q ? member(q, "origins") : nullptr)) asked.push_back(o);
@@ -199,7 +205,9 @@ bool ExtensionManager::Impl::dispatch_more(MsgCtx *c, const std::string &op, Jso
             std::vector<std::string> missing;
             for (auto &p : asked) {
                 if (have(p)) continue;
-                if (!optional.count(p) && !(is_origin(p) && optional.count("<all_urls>"))) {
+                bool declared = optional.count(p) > 0;
+                if (!declared && is_origin(p)) for (auto &o : optional) if (is_origin(o) && matchpattern::covers(o, p)) declared = true;
+                if (!declared) {
                     respond_err(r, "Cannot request permission " + p + " since it was not declared in optional_permissions");
                     return true;
                 }
