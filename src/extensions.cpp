@@ -5,6 +5,7 @@
 #include <archive.h>
 #include <archive_entry.h>
 #include <json-glib/json-glib.h>
+#include <gio/gunixsocketaddress.h>
 #include <curl/curl.h>
 #include <unistd.h>
 
@@ -168,6 +169,11 @@ struct Ext {
 
     // toolbar action / extension pages
     bool webreq_listening = false;  // a webRequest listener is registered (observe-only)
+    std::vector<std::string> wr_patterns;  // URL patterns of blocking webRequest listeners (webrequest.inc)
+    bool wr_started = false;               // the background page has loaded once this session
+    // Until its background page has run once, an extension that may block but has never told us its
+    // patterns holds every request (Firefox does the same at startup), so nothing slips past it.
+    bool wr_pending() const { return !wr_started && wr_patterns.empty() && has_permission("webRequestBlocking") && (!bg_page.empty() || !bg_scripts.empty()); }
     bool has_action = false;
     std::string popup, options_page, default_title, icon_rel;
     // declarativeNetRequest
@@ -241,6 +247,13 @@ struct ExtensionManager::Impl {
     bool dispatch_cookies(MsgCtx *c, const std::string &op, JsonObject *args, ReplyHandle *r);
     bool dispatch_extra(MsgCtx *c, const std::string &op, JsonObject *args, const std::string &sender_url, bool top, ReplyHandle *r);
     bool dispatch_more(MsgCtx *c, const std::string &op, JsonObject *args, ReplyHandle *r);  // ext_apis.inc
+    // blocking webRequest through the web-process module (webrequest.inc)
+    GSocketService *wr_service = nullptr;
+    std::string wr_socket_path;
+    WebKitWebView *view_for_page(guint64 page_id, int *tab_id);
+    std::string wr_filters_json() const;
+    void wr_broadcast();
+    void wr_handle(GOutputStream *out, const std::string &line);
     std::function<void(const std::string &)> on_open_popup;
     struct DownloadRec { guint64 id; std::string uuid, url, filename, state = "in_progress"; WebKitDownload *dl = nullptr; };
     std::vector<DownloadRec> downloads;
@@ -308,6 +321,7 @@ void ExtensionManager::Impl::load_registry() {
         e->enabled = bool_of(o, "enabled", true);
         e->pending_event = str_of(o, "pending_event");
         for (auto &g : strings_of(o, "granted")) e->granted.insert(g);
+        e->wr_patterns = strings_of(o, "wr_patterns");
         if (e->id.empty() || e->uuid.empty()) continue;
         e->handler = "reed_" + std::string(e->uuid);
         e->handler.erase(std::remove(e->handler.begin(), e->handler.end(), '-'), e->handler.end());
@@ -328,6 +342,9 @@ void ExtensionManager::Impl::save_registry() {
         out += ",\"granted\":[";
         bool f2 = true;
         for (auto &g : e->granted) { if (!f2) out += ","; f2 = false; out += quote(g); }
+        out += "],\"wr_patterns\":[";  // blocking webRequest filters, known to web processes before the background page starts
+        f2 = true;
+        for (auto &g : e->wr_patterns) { if (!f2) out += ","; f2 = false; out += quote(g); }
         out += "]}";
     }
     out += "]";
@@ -1216,6 +1233,7 @@ void ExtensionManager::Impl::start_background(Ext &e) {
         auto *self = static_cast<BgCtx *>(ud);
         Ext &ex = *self->ext;
         ex.bg_ready = true;
+        if (!ex.wr_started) { bool was = ex.wr_pending(); ex.wr_started = true; if (was) self->mgr->wr_broadcast(); }
         if (!ex.pending_event.empty()) {
             self->mgr->fire(ex, "runtime.onInstalled", "[{\"reason\":" + quote(ex.pending_event) + ",\"temporary\":false}]", false);
             ex.pending_event.clear();
@@ -1619,14 +1637,14 @@ static const char *guess_type(const std::string &url, bool main) {
 }
 
 static void webreq_emit(ExtensionManager::Impl *d, const char *event, WebKitWebView *view, const std::string &id, const std::string &url,
-                        const std::string &method, const std::string &type, int status) {
+                        const std::string &method, const std::string &type, int status, const std::string &extra = "") {
     int tab = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(view), "reed-tab-id"));
     const char *doc = webkit_web_view_get_uri(view);
     std::string det = "{\"requestId\":" + quote(id) + ",\"url\":" + quote(url) + ",\"method\":" + quote(method) + ",\"type\":" + quote(type) +
                       ",\"tabId\":" + std::to_string(tab) + ",\"frameId\":0,\"parentFrameId\":-1,\"timeStamp\":" + std::to_string(g_get_real_time() / 1000.0) +
                       ",\"originUrl\":" + quote(doc ? doc : "") + ",\"documentUrl\":" + quote(doc ? doc : "");
     if (status) det += ",\"statusCode\":" + std::to_string(status);
-    det += "}";
+    det += extra + "}";
     for (auto &e : d->exts) if (e->enabled && e->bg && e->bg_ready && e->webreq_listening && e->has_permission("webRequest")) d->fire(*e, event, "[" + det + "]", false);
 }
 
@@ -1650,6 +1668,29 @@ static void on_resource_started(WebKitWebView *view, WebKitWebResource *res, Web
         WebKitURIResponse *resp = webkit_web_resource_get_response(r);
         webreq_emit(x->d, "webRequest.onCompleted", x->view, x->id, x->url, x->method, x->type, resp ? static_cast<int>(webkit_uri_response_get_status_code(resp)) : 0);
     }), c, +[](gpointer p, GClosure *) { auto *x = static_cast<Ctx *>(p); g_object_unref(x->view); delete x; }, GConnectFlags(0));
+    void (*on_response)(WebKitWebResource *, GParamSpec *, gpointer) = [](WebKitWebResource *r, GParamSpec *, gpointer p) {
+        auto *x = static_cast<Ctx *>(p);
+        WebKitURIResponse *resp = webkit_web_resource_get_response(r);
+        if (!resp) return;
+        std::string hdrs = ",\"responseHeaders\":[";
+        if (SoupMessageHeaders *h = webkit_uri_response_get_http_headers(resp)) {
+            SoupMessageHeadersIter it;
+            const char *n, *v;
+            soup_message_headers_iter_init(&it, h);
+            bool first = true;
+            while (soup_message_headers_iter_next(&it, &n, &v)) {
+                if (!first) hdrs += ",";
+                first = false;
+                hdrs += "{\"name\":" + quote(n) + ",\"value\":" + quote(v) + "}";
+            }
+        }
+        hdrs += "]";
+        int status = static_cast<int>(webkit_uri_response_get_status_code(resp));
+        std::string line = ",\"statusLine\":" + quote("HTTP/1.1 " + std::to_string(status));
+        webreq_emit(x->d, "webRequest.onHeadersReceived", x->view, x->id, x->url, x->method, x->type, status, hdrs + line);
+        webreq_emit(x->d, "webRequest.onResponseStarted", x->view, x->id, x->url, x->method, x->type, status, hdrs + line);
+    };
+    g_signal_connect(res, "notify::response", G_CALLBACK(on_response), c);
     g_signal_connect(res, "failed", G_CALLBACK(+[](WebKitWebResource *, GError *, gpointer p) {
         auto *x = static_cast<Ctx *>(p);
         webreq_emit(x->d, "webRequest.onErrorOccurred", x->view, x->id, x->url, x->method, x->type, 0);
@@ -1708,6 +1749,19 @@ bool ExtensionManager::Impl::dispatch_extra(MsgCtx *c, const std::string &op, Js
         return true;
     }
     if (op == "webreq.listen") { e.webreq_listening = true; respond_ok(r, "null"); return true; }
+    if (op == "webreq.blocking") {  // the full, current list of URL patterns that need a synchronous answer
+        if (!e.has_permission("webRequestBlocking")) { respond_err(r, "The \"webRequestBlocking\" permission is required for blocking webRequest listeners."); return true; }
+        e.wr_patterns.clear();
+        if (JsonArray *a = arr_of(args, "urls"))
+            for (guint i = 0; i < json_array_get_length(a); i++) {
+                const char *u = json_array_get_string_element(a, i);
+                if (u && std::find(e.wr_patterns.begin(), e.wr_patterns.end(), u) == e.wr_patterns.end()) e.wr_patterns.push_back(u);
+            }
+        wr_broadcast();
+        save_registry();
+        respond_ok(r, "null");
+        return true;
+    }
     if (op == "port.connect") {
         std::string id = str_of(args, "id"), name = str_of(args, "name");
         PortEnd from = end_of(c), to;
@@ -2148,6 +2202,7 @@ void ExtensionManager::Impl::unload(Ext &e) {
     }
     if (e.bg_ucm) { g_object_unref(e.bg_ucm); e.bg_ucm = nullptr; }
     e.bg_started = false; e.bg_ready = false; e.webreq_listening = false;
+    if (!e.wr_patterns.empty()) { e.wr_patterns.clear(); wr_broadcast(); }
     e.waiting.clear();
     // 3. take scripts, styles, handlers and network rules out of every open tab
     ++e.dnr_generation;  // a rules save still in flight must not re-add the filter
@@ -2233,3 +2288,4 @@ void ExtensionManager::tab_updated(int id, const std::string &status, const std:
 }
 
 #include "ext_apis.inc"
+#include "webrequest.inc"

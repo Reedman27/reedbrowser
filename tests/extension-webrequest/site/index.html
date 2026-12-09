@@ -1,0 +1,14 @@
+<!doctype html><title>wr-test</title>
+<script>var r = {};</script>
+<script src="/blockme.js" onload="r.block='LOADED'" onerror="r.block='blocked'"></script>
+<script src="/asyncblock.js" onload="r.async='LOADED'" onerror="r.async='blocked'"></script>
+<script src="/redirme.js"></script>
+<img src="/pixel.png" onload="r.img='ok'" onerror="r.img='err'">
+<script>
+fetch("/echo").then(x => x.json()).then(h => {
+  r.redir = window.REDIR || "no";
+  r.header = h["X-Reed-Test"] || "missing";
+  r.ua = h["User-Agent"];
+  setTimeout(() => { document.title = "WR " + JSON.stringify(r); fetch("/done"); }, 200);
+});
+</script>

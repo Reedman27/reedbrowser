@@ -338,47 +338,110 @@ const permissions = wrapAll({
 permissions.onAdded = ev("permissions.onAdded");
 permissions.onRemoved = ev("permissions.onRemoved");
 
-// Observe-only webRequest: WebKitGTK cannot block or rewrite requests synchronously, so listeners
-// are notified (onBeforeRequest / onCompleted / onErrorOccurred) and "blocking" responses are ignored.
+// webRequest. Blocking listeners (extraInfoSpec "blocking") are answered synchronously through the
+// web-process module (src/webprocess/): onBeforeRequest can cancel or redirect, onBeforeSendHeaders can
+// cancel or rewrite request headers. onCompleted / onErrorOccurred / onHeadersReceived / onResponseStarted
+// are observe-only (WebKitGTK exposes responses to the UI process only after the fact).
 function patternToRegExp(p) {
     if (p === "<all_urls>") return /^(https?|wss?|ftp):\/\//;
     const m = /^(\*|https?|wss?|ftp):\/\/([^\/]*)(\/.*)$/.exec(p);
     if (!m) return null;
     const esc = (t) => t.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
-    const scheme = m[1] === "*" ? "https?" : m[1];
+    const scheme = m[1] === "*" ? "(?:https?|wss?)" : m[1];
     let host = m[2] === "*" ? "[^/]*" : m[2].startsWith("*.") ? "(?:[^/]*\\.)?" + esc(m[2].slice(2)) : esc(m[2]);
     return new RegExp("^" + scheme + ":\\/\\/" + host + "(?::\\d+)?" + esc(m[3]) + "$");
 }
+// Events answered in the web-process round trip (every listener of these needs it, blocking or not).
+const SYNC_EVENTS = new Set(["webRequest.onBeforeSendHeaders", "webRequest.onSendHeaders"]);
+const reqEvents = [];
+let syncUrlsSent = "";
+function publishSyncUrls() {
+    const urls = new Set();
+    for (const e of reqEvents)
+        for (const [, flt] of e._f) if (flt.blocking || SYNC_EVENTS.has(e._name)) for (const u of flt.urls) urls.add(u);
+    const list = [...urls].sort();
+    const key = JSON.stringify(list);
+    if (key === syncUrlsSent) return;
+    syncUrlsSent = key;
+    post("webreq.blocking", { urls: list }).catch((err) => console.warn("webRequest blocking unavailable:", err && err.message));
+}
 class ReqEv extends Ev {
-    constructor(name) { super(name); this._f = new Map(); }
-    addListener(f, filter) {
+    constructor(name) { super(name); this._f = new Map(); reqEvents.push(this); }
+    addListener(f, filter, extra) {
         if (typeof f !== "function") return;
+        if (!filter || !Array.isArray(filter.urls)) throw new TypeError(this._name + ".addListener: filter.urls is required");
         this._l.add(f);
-        const urls = (filter && filter.urls) || ["<all_urls>"];
-        this._f.set(f, { res: urls.map(patternToRegExp).filter(Boolean), types: filter && filter.types, tabId: filter && filter.tabId });
+        const urls = filter.urls;
+        const ex = Array.isArray(extra) ? extra : [];
+        this._f.set(f, { urls, res: urls.map(patternToRegExp).filter(Boolean), types: filter.types, tabId: filter.tabId,
+                         blocking: ex.includes("blocking"), headers: ex.includes("requestHeaders") || ex.includes("responseHeaders") });
         post("webreq.listen").catch(() => {});
+        if (ex.includes("blocking") || SYNC_EVENTS.has(this._name)) publishSyncUrls();
     }
-    removeListener(f) { this._l.delete(f); this._f.delete(f); }
+    removeListener(f) {
+        const had = this._f.get(f);
+        this._l.delete(f); this._f.delete(f);
+        if (had && (had.blocking || SYNC_EVENTS.has(this._name))) publishSyncUrls();
+    }
+    _match(flt, d) {
+        if (flt.res.length && !flt.res.some((r) => r.test(d.url))) return false;
+        if (flt.types && !flt.types.includes(d.type)) return false;
+        if (flt.tabId !== undefined && flt.tabId !== d.tabId) return false;
+        return true;
+    }
+    _strip(flt, d) {
+        if (flt.headers) return d;
+        const c = Object.assign({}, d); delete c.requestHeaders; delete c.responseHeaders; return c;
+    }
+    // Observe path (UI process): listeners that block are served by _block instead, so nobody sees a request twice.
     _fire(d) {
         for (const f of [...this._l]) {
             const flt = this._f.get(f);
-            if (flt) {
-                if (flt.res.length && !flt.res.some((r) => r.test(d.url))) continue;
-                if (flt.types && !flt.types.includes(d.type)) continue;
-                if (flt.tabId !== undefined && flt.tabId !== d.tabId) continue;
-            }
-            try { f(d); } catch (e) { console.error(e); }
+            if (!flt || flt.blocking || !this._match(flt, d)) continue;
+            try { f(this._strip(flt, d)); } catch (e) { console.error(e); }
         }
+    }
+    // Synchronous path: returns the combined BlockingResponse.
+    async _block(d, all) {
+        const out = {};
+        for (const f of [...this._l]) {
+            const flt = this._f.get(f);
+            if (!flt || (!all && !flt.blocking) || !this._match(flt, d)) continue;
+            let r;
+            try { r = f(this._strip(flt, d)); if (flt.blocking && r && typeof r.then === "function") r = await r; }
+            catch (e) { console.error(e); continue; }
+            if (!flt.blocking || !r || typeof r !== "object") continue;
+            if (r.cancel) return { cancel: true };
+            if (typeof r.redirectUrl === "string" && r.redirectUrl) return { redirectUrl: r.redirectUrl };
+            if (Array.isArray(r.requestHeaders)) { out.requestHeaders = r.requestHeaders; d.requestHeaders = r.requestHeaders; }
+        }
+        return out;
     }
 }
 const webRequest = wrapAll({
-    handlerBehaviorChanged: () => undefined,
-    filterResponseData: () => { report("webRequest.filterResponseData"); throw new Error("webRequest.filterResponseData is not supported by ReedBrowser"); },
+    handlerBehaviorChanged: () => Promise.resolve(),
     MAX_HANDLER_BEHAVIOR_CHANGED_CALLS_PER_10_MINUTES: 20,
+    ResourceType: Object.freeze({ MAIN_FRAME: "main_frame", SUB_FRAME: "sub_frame", STYLESHEET: "stylesheet", SCRIPT: "script", IMAGE: "image",
+        OBJECT: "object", OBJECT_SUBREQUEST: "object_subrequest", XMLHTTPREQUEST: "xmlhttprequest", XSLT: "xslt", PING: "ping", BEACON: "beacon",
+        XML_DTD: "xml_dtd", FONT: "font", MEDIA: "media", WEBSOCKET: "websocket", CSP_REPORT: "csp_report", IMAGESET: "imageset",
+        WEB_MANIFEST: "web_manifest", SPECULATIVE: "speculative", OTHER: "other" }),
 });
-for (const n of ["onBeforeRequest", "onCompleted", "onErrorOccurred"]) webRequest[n] = (events["webRequest." + n] = new ReqEv("webRequest." + n));
-for (const n of ["onBeforeSendHeaders", "onSendHeaders", "onHeadersReceived", "onAuthRequired", "onResponseStarted", "onBeforeRedirect"])
-    webRequest[n] = inertEv("webRequest." + n);
+for (const n of ["onBeforeRequest", "onBeforeSendHeaders", "onSendHeaders", "onHeadersReceived", "onResponseStarted", "onCompleted", "onErrorOccurred"])
+    webRequest[n] = (events["webRequest." + n] = new ReqEv("webRequest." + n));
+for (const n of ["onAuthRequired", "onBeforeRedirect"]) webRequest[n] = inertEv("webRequest." + n);
+// filterResponseData is deliberately absent (not a throwing stub) so feature checks such as uBlock Origin's
+// `typeof browser.webRequest.filterResponseData === "function"` take their fallback path.
+if (ctx === "background") Object.defineProperty(self, "__reedWRBlock", {
+    value: async (d) => {
+        const req = Object.assign({}, d); delete req.requestHeaders;
+        const a = await events["webRequest.onBeforeRequest"]._block(req, false);
+        if (a.cancel || a.redirectUrl) return a;
+        const b = await events["webRequest.onBeforeSendHeaders"]._block(d, true);
+        if (b.cancel) return b;
+        events["webRequest.onSendHeaders"]._block(Object.assign({}, d), true).catch(() => {});
+        return b.requestHeaders ? { requestHeaders: b.requestHeaders } : {};
+    },
+});
 
 const webNavigation = wrapAll({
     getFrame: (d) => post("tabs.get", { id: d.tabId }).then((t) => ({ errorOccurred: false, url: t.url, parentFrameId: -1, processId: -1, frameId: 0 })),

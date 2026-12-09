@@ -2984,6 +2984,17 @@ int main(int argc, char **argv) {
         };
         host.data_api = [bp](const std::string &op, const std::string &args, std::string *out) { return browser_data_api(bp, op, args, out); };
         browser.ext = std::make_unique<ExtensionManager>(browser.data_dir, browser.normal_session, std::move(host));
+        // Blocking webRequest needs our web-process module. Prefer the one built next to this executable
+        // (running from the build tree), else the installed copy.
+        std::string module_dir = REEDBROWSER_WEBPROCESS_DIR;
+        if (char *exe = g_file_read_link("/proc/self/exe", nullptr)) {
+            char *dir = g_path_get_dirname(exe);
+            std::string local = std::string(dir) + "/web-process-extensions";
+            if (g_file_test((local + "/libreed-webprocess.so").c_str(), G_FILE_TEST_EXISTS)) module_dir = local;
+            g_free(dir);
+            g_free(exe);
+        }
+        browser.ext->enable_request_hooks(module_dir);
     }
 
     GtkApplication *app = gtk_application_new("org.reedbrowser.Browser", G_APPLICATION_HANDLES_OPEN);

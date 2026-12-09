@@ -1,0 +1,9 @@
+{
+  "manifest_version": 2,
+  "name": "ReedBrowser blocking webRequest test",
+  "version": "1.0",
+  "browser_specific_settings": { "gecko": { "id": "webrequest-test@reedbrowser.test" } },
+  "permissions": ["webRequest", "webRequestBlocking", "http://127.0.0.1/*"],
+  "background": { "scripts": ["bg.js"] },
+  "web_accessible_resources": ["web/noop.js"]
+}

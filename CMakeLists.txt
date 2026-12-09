@@ -14,6 +14,7 @@ find_package(PkgConfig REQUIRED)
 find_package(SQLite3 REQUIRED)
 pkg_check_modules(GTK4 REQUIRED IMPORTED_TARGET gtk4)
 pkg_check_modules(WEBKIT REQUIRED IMPORTED_TARGET webkitgtk-6.0)
+pkg_check_modules(WEBKITWP REQUIRED IMPORTED_TARGET webkitgtk-web-process-extension-6.0)
 pkg_check_modules(JSONGLIB REQUIRED IMPORTED_TARGET json-glib-1.0)
 pkg_check_modules(LIBARCHIVE REQUIRED IMPORTED_TARGET libarchive)
 pkg_check_modules(CURL REQUIRED IMPORTED_TARGET libcurl)
@@ -29,7 +30,17 @@ set_property(SOURCE src/extensions.cpp APPEND PROPERTY OBJECT_DEPENDS ${CMAKE_CU
 target_include_directories(reedbrowser PRIVATE src ${CMAKE_CURRENT_BINARY_DIR}/gen)
 target_link_libraries(reedbrowser PRIVATE PkgConfig::GTK4 PkgConfig::WEBKIT PkgConfig::JSONGLIB PkgConfig::LIBARCHIVE PkgConfig::CURL SQLite::SQLite3)
 target_compile_options(reedbrowser PRIVATE -Wall -Wextra -Wpedantic -Wno-unused-parameter)
-target_compile_definitions(reedbrowser PRIVATE REEDBROWSER_VERSION="${PROJECT_VERSION}" REEDBROWSER_EXT_VERSION="${PROJECT_VERSION}")
+target_compile_definitions(reedbrowser PRIVATE REEDBROWSER_VERSION="${PROJECT_VERSION}" REEDBROWSER_EXT_VERSION="${PROJECT_VERSION}"
+  REEDBROWSER_WEBPROCESS_DIR="${CMAKE_INSTALL_FULL_LIBDIR}/reedbrowser/web-process-extensions")
+
+# Loaded by WebKit into each web process: blocking webRequest for extensions (see src/webprocess/).
+# Built next to the executable so ./build/reedbrowser finds it without installing.
+add_library(reed-webprocess MODULE src/webprocess/reed-webprocess.cpp)
+set_target_properties(reed-webprocess PROPERTIES PREFIX "lib" LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/web-process-extensions)
+target_include_directories(reed-webprocess PRIVATE src)
+target_link_libraries(reed-webprocess PRIVATE PkgConfig::WEBKITWP PkgConfig::JSONGLIB)
+target_compile_options(reed-webprocess PRIVATE -Wall -Wextra -Wno-unused-parameter -fvisibility=hidden)
+add_dependencies(reedbrowser reed-webprocess)
 
 # Unit tests (ctest). Both are standalone programs; the DNR one also asks WebKit to compile the rules.
 include(CTest)
@@ -51,5 +62,6 @@ if(BUILD_TESTING)
 endif()
 
 install(TARGETS reedbrowser RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(TARGETS reed-webprocess LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}/reedbrowser/web-process-extensions)
 install(FILES README.md LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/reedbrowser)
 install(FILES packaging/reedbrowser.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)

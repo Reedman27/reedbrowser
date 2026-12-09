@@ -55,6 +55,9 @@ public:
 
     // Runtime (needs GTK/WebKit running).
     void start();                                       // register scheme, start background pages
+    // Blocking webRequest: listen on a private socket and load the web-process module from module_dir.
+    // Must run before the first web view is created (WebKit fixes the sandbox at the first web process).
+    void enable_request_hooks(const std::string &module_dir);
     void attach_view(WebKitWebView *view, WebKitUserContentManager *ucm, int tab_id, bool is_private);
     void detach_view(WebKitWebView *view);
     void tab_created(int id);
