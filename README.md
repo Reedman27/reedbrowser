@@ -1,5 +1,7 @@
 # ReedBrowser
 
+> **If you are reading this on Forgejo, you cannot commit or do anything here, as these repositories are mirrors. Go to [https://github.com/Reedman27/reedbrowser](https://github.com/Reedman27/reedbrowser) instead.**
+
 [![Fedora 45 build](https://github.com/Reedman27/reedbrowser/actions/workflows/fedora-build.yml/badge.svg)](https://github.com/Reedman27/reedbrowser/actions/workflows/fedora-build.yml)
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0--only-blue.svg)](LICENSE)
 [![Version](https://img.shields.io/badge/version-0.7.0-8A63D2)](packaging/reedbrowser.spec)
