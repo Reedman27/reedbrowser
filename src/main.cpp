@@ -54,6 +54,8 @@ struct Tab {
     bool needs_load{false};     // restored or opened in the background: `uri` is loaded when the tab is first shown
     bool home_nav{false};       // load_home() was called: the next reed://newtab/ navigation is ours
     bool error_page{false};     // showing one of our error pages, not the site at `uri`
+    bool error_pending{false};  // ... which was handed to WebKit but is not on screen yet
+    bool committed{false};      // the current load reached the screen (a download or a cancelled load never does)
     std::string source_of;      // "view source" tab: the address whose source it shows
     std::string title{"New tab"};
     std::string uri;
@@ -114,6 +116,15 @@ struct Browser {
     bool address_dirty{false};  // the user typed in the address bar; don't overwrite it on page events
     std::string hover_link;
     bool web_fullscreen{false};
+    GtkWidget *reload_btn{};            // turns into Stop while the active tab loads
+    guint status_timer{0};              // hides the message in the corner again
+    guint focus_idle{0};                // pending focus_content()
+    bool want_address{false};           // ... which should go to the address bar
+    GtkWidget *downloads_btn{};         // shown once something was downloaded in this session
+    GtkWidget *downloads_win{}, *downloads_list{};
+    guint downloads_timer{0};
+    bool quit_confirmed{false};         // the user agreed to stop running downloads
+    struct HistCtx *history{};          // open history window, if any
 };
 
 // Forward declarations for features defined after the settings UI.
@@ -155,8 +166,37 @@ static bool shows_home(const Tab *tab) { return !tab->needs_load && !tab->error_
 // Addresses as extensions see them: Firefox's name for the new-tab page instead of our internal one.
 static std::string public_uri(const char *uri) { return !uri ? "" : g_str_has_prefix(uri, "reed://") ? "about:newtab" : uri; }
 
-static void set_status(Browser *b, const std::string &s) {
-    if (b->status) gtk_label_set_text(GTK_LABEL(b->status), s.c_str());
+static void ask_user(Browser *b, const std::string &title, const std::string &body, std::function<void(bool)> done,
+                     const char *yes_label = "Allow", const char *no_label = "Deny");
+static WebKitWebView *create_tab(Browser *b, bool private_mode, const std::string &uri, bool background, WebKitWebView *related = nullptr);
+
+// A short message in the bottom corner. It lies over the page, so nothing moves, and goes away by itself
+// (`keep`: until the next message, used for the address of the link under the pointer). "" hides it.
+static void set_status(Browser *b, const std::string &s, bool keep = false) {
+    if (!b->status) return;
+    if (b->status_timer) { g_source_remove(b->status_timer); b->status_timer = 0; }
+    gtk_label_set_text(GTK_LABEL(b->status), s.c_str());
+    gtk_widget_set_visible(b->status, !s.empty() && !b->web_fullscreen);
+    if (s.empty() || keep) return;
+    b->status_timer = g_timeout_add(5000, +[](gpointer d) -> gboolean {
+        auto *br = static_cast<Browser *>(d);
+        br->status_timer = 0;
+        if (br->status) gtk_widget_set_visible(br->status, FALSE);
+        return G_SOURCE_REMOVE;
+    }, b);
+}
+
+static void perm_finish(Browser *b, bool allow, bool remember);
+static void sync_permission_bar(Browser *b);
+
+static void close_on_escape(GtkWidget *win) {
+    GtkEventController *keys = gtk_event_controller_key_new();
+    g_signal_connect(keys, "key-pressed", G_CALLBACK(+[](GtkEventControllerKey *, guint keyval, guint, GdkModifierType, gpointer w) -> gboolean {
+        if (keyval != GDK_KEY_Escape) return FALSE;
+        gtk_window_close(GTK_WINDOW(w));
+        return TRUE;
+    }), win);
+    gtk_widget_add_controller(win, keys);
 }
 
 // ---- ad / tracker blocking lists (FilterManager) -------------------------------------------------
@@ -219,12 +259,12 @@ static std::string link_inner(const std::string &title, const std::string &uri) 
 }
 
 static std::string homepage_html(Browser *b, bool private_mode) {
-    std::string html = R"HTML(<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; form-action https: http:"><title>New Tab</title><style>
-:root{color-scheme:light dark;--accent:#6ea8fe}*{box-sizing:border-box}body{margin:0;min-height:100vh;background:radial-gradient(1100px 520px at 50% -8%,#e9eefb 0%,#f5f6f8 60%);color:#20242b;font:15px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}.wrap{max-width:820px;margin:0 auto;padding:11vh 28px 60px}.logo{display:flex;align-items:center;gap:14px;margin-bottom:6px}.mark{width:46px;height:46px;border-radius:14px;background:linear-gradient(135deg,var(--reed-accent),#7c5cff);display:grid;place-items:center;color:#fff;font-weight:700;font-size:25px;box-shadow:0 8px 24px color-mix(in srgb,var(--reed-accent) 35%,transparent)}.brand{font-size:36px;font-weight:700;letter-spacing:-1.2px;margin:0}.sub{color:#747b86;margin:0 0 30px 60px;margin-top:-2px}.search{display:flex;background:#fff;border:1px solid #dce0e6;border-radius:999px;padding:15px 22px;box-shadow:0 6px 26px #1720331a;transition:border-color .15s,box-shadow .15s}.search input{border:0;outline:0;background:transparent;color:inherit;width:100%;font:inherit;font-size:16px}.section{margin-top:38px}.heading{font-size:11.5px;font-weight:700;letter-spacing:.12em;color:#747b86;margin-bottom:14px;display:flex;align-items:center}.links{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:10px}.link{display:flex;align-items:center;gap:11px;padding:11px 14px;border:1px solid #e0e3e8;border-radius:14px;background:#fff;color:inherit;text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;transition:transform .12s,border-color .12s,background .12s}.link:hover{border-color:#8b9bb6;background:#fafbfc;transform:translateY(-1px)}.link i{flex:none;width:28px;height:28px;border-radius:9px;display:grid;place-items:center;font-style:normal;font-weight:700;font-size:13px;color:#fff;background:hsl(var(--h,220) 55% 48%)}.link span{overflow:hidden;text-overflow:ellipsis}.muted{color:#858c96;font-size:13px}@media(prefers-color-scheme:dark){body{background:radial-gradient(1100px 520px at 50% -8%,#1d2230 0%,#14161b 62%);color:#e7e9ed}.search,.link{background:#1c1f26;border-color:#2d323d}.link:hover{background:#242832;border-color:#4a5262}.sub,.heading,.muted{color:#8f98a6}}</style></head><body><main class="wrap"><div class="logo"><div class="mark">R</div><h1 class="brand">ReedBrowser</h1></div><div class="sub">A quieter place to browse.</div><form class="search" action="@ACTION@" method="get"><input name="@PARAM@" autofocus placeholder="Search the web or enter an address" aria-label="Search"></form>)HTML";
+    std::string html = R"HTML(<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; form-action reed:"><title>New Tab</title><style>
+:root{color-scheme:light dark;--accent:#6ea8fe}*{box-sizing:border-box}body{margin:0;min-height:100vh;background:radial-gradient(1100px 520px at 50% -8%,#e9eefb 0%,#f5f6f8 60%);color:#20242b;font:15px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}.wrap{max-width:820px;margin:0 auto;padding:11vh 28px 60px}.logo{display:flex;align-items:center;gap:14px;margin-bottom:6px}.mark{width:46px;height:46px;border-radius:14px;background:linear-gradient(135deg,var(--reed-accent),#7c5cff);display:grid;place-items:center;color:#fff;font-weight:700;font-size:25px;box-shadow:0 8px 24px color-mix(in srgb,var(--reed-accent) 35%,transparent)}.brand{font-size:36px;font-weight:700;letter-spacing:-1.2px;margin:0}.sub{color:#747b86;margin:0 0 30px 60px;margin-top:-2px}.search{display:flex;background:#fff;border:1px solid #dce0e6;border-radius:999px;padding:15px 22px;box-shadow:0 6px 26px #1720331a;transition:border-color .15s,box-shadow .15s}.search input{border:0;outline:0;background:transparent;color:inherit;width:100%;font:inherit;font-size:16px}.section{margin-top:38px}.heading{font-size:11.5px;font-weight:700;letter-spacing:.12em;color:#747b86;margin-bottom:14px;display:flex;align-items:center}.links{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:10px}.link{display:flex;align-items:center;gap:11px;padding:11px 14px;border:1px solid #e0e3e8;border-radius:14px;background:#fff;color:inherit;text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;transition:transform .12s,border-color .12s,background .12s}.link:hover{border-color:#8b9bb6;background:#fafbfc;transform:translateY(-1px)}.link i{flex:none;width:28px;height:28px;border-radius:9px;display:grid;place-items:center;font-style:normal;font-weight:700;font-size:13px;color:#fff;background:hsl(var(--h,220) 55% 48%)}.link span{overflow:hidden;text-overflow:ellipsis}.muted{color:#858c96;font-size:13px}@media(prefers-color-scheme:dark){body{background:radial-gradient(1100px 520px at 50% -8%,#1d2230 0%,#14161b 62%);color:#e7e9ed}.search,.link{background:#1c1f26;border-color:#2d323d}.link:hover{background:#242832;border-color:#4a5262}.sub,.heading,.muted{color:#8f98a6}}</style></head><body><main class="wrap"><div class="logo"><div class="mark">R</div><h1 class="brand">ReedBrowser</h1></div><div class="sub">A quieter place to browse.</div><form class="search" action="reed://search" method="get"><input type="hidden" name="t" value="@TOKEN@"><input name="q" autofocus autocomplete="off" placeholder="Search the web or enter an address" aria-label="Search"></form>)HTML";
     {
         const auto &eng = urlutil::engine(b->search_engine);
         auto put = [&](const char *key, const std::string &val) { auto p = html.find(key); if (p != std::string::npos) html.replace(p, strlen(key), html_escape(val)); };
-        put("@ACTION@", eng.home); put("@PARAM@", eng.param);
+        put("@TOKEN@", b->home_token);
         put("Search the web or enter an address", std::string("Search with ") + eng.name + " or enter an address");
     }
     html += "<style>:root{--reed-accent:" + b->accent + ";} .search:focus-within{border-color:var(--reed-accent);box-shadow:0 0 0 3px color-mix(in srgb,var(--reed-accent) 22%,transparent)}.link:hover{border-color:var(--reed-accent)!important}</style>";
@@ -397,16 +437,16 @@ static std::string page_button(Browser *b, const char *action, const char *label
     return std::string("<a class='btn") + (main ? " main" : "") + "' href='reed://" + action + "?t=" + b->home_token + "'>" + label + "</a>";
 }
 static void show_message_page(Tab *tab, const std::string &html, const std::string &for_uri) {
-    tab->error_page = true;
+    tab->error_pending = true;
     webkit_web_view_load_alternate_html(tab->view, html.c_str(), for_uri.c_str(), kErrorBase);
 }
 
 static void update_tab_label(Tab *tab) {
     if (!tab || !tab->title_label) return;
-    std::string label = tab->private_mode ? "◉ " : "";
-    label += tab->title.empty() ? "New tab" : tab->title;
-    if (label.size() > 34) label = label.substr(0, 31) + "…";
-    gtk_label_set_text(GTK_LABEL(tab->title_label), label.c_str());
+    const std::string title = tab->title.empty() ? "New tab" : tab->title;
+    gtk_label_set_text(GTK_LABEL(tab->title_label), ((tab->private_mode ? "◉ " : "") + title).c_str());  // the label shortens itself
+    const bool show_uri = !tab->uri.empty() && !is_home_uri(tab->uri.c_str()) && tab->uri != title && tab->source_of.empty();
+    gtk_widget_set_tooltip_text(tab->tab_label, ((tab->private_mode ? "Private: " : "") + title + (show_uri ? "\n" + tab->uri.substr(0, 300) : "")).c_str());
 }
 
 static void update_chrome(Browser *b, Tab *tab) {
@@ -414,10 +454,13 @@ static void update_chrome(Browser *b, Tab *tab) {
     const char *uri = webkit_web_view_get_uri(tab->view);
     std::string shown = !tab->source_of.empty() ? "view-source:" + tab->source_of : tab->needs_load ? tab->uri : uri ? uri : "";
     if (shown == "about:blank" || is_home_uri(shown.c_str())) shown.clear();
-    if (!b->address_dirty) {
+    if (!b->address_dirty && shown != gtk_editable_get_text(GTK_EDITABLE(b->address))) {
         b->suggest_lock = true;
         gtk_editable_set_text(GTK_EDITABLE(b->address), shown.c_str());
         b->suggest_lock = false;
+        // Setting the text drops the selection. After Ctrl+L the user is about to replace the address; without
+        // this, what they type would be added to the end of the new one.
+        if (b->address_focused) gtk_editable_select_region(GTK_EDITABLE(b->address), 0, -1);
     }
     {   // padlock: verified HTTPS, warning for HTTPS with errors (user accepted) or plain HTTP
         const char *icon = nullptr, *tip = nullptr;
@@ -432,6 +475,7 @@ static void update_chrome(Browser *b, Tab *tab) {
     const char *title = webkit_web_view_get_title(tab->view);
     std::string window_title = title && *title ? title : "ReedBrowser";
     if (tab->private_mode) window_title += " — Private";
+    if (tab->private_mode) gtk_widget_add_css_class(b->toolbar, "private-ui"); else gtk_widget_remove_css_class(b->toolbar, "private-ui");
     gtk_window_set_title(GTK_WINDOW(b->window), window_title.c_str());
     if (b->bookmark_btn) {
         bool marked = !tab->private_mode && uri && g_str_has_prefix(uri, "http") && b->store.is_bookmarked(uri);
@@ -480,18 +524,31 @@ static void schedule_save_session(Browser *b) {
 }
 
 static std::string safe_filename(const char *name) {
-    std::string out = name && *name ? name : "download";
-    for (char &c : out) if (c == '/' || c == '\\' || c == '\0') c = '_';
+    char *valid = g_utf8_make_valid(name && *name ? name : "download", -1);
+    std::string out = valid;
+    g_free(valid);
+    for (char &c : out) if (c == '/' || c == '\\' || static_cast<unsigned char>(c) < 0x20) c = '_';
     if (out == "." || out == "..") out = "download";
+    if (out.size() > 200) {  // file systems allow 255 bytes; keep the extension and never cut inside a character
+        const size_t dot = out.find_last_of('.');
+        const std::string ext = dot != std::string::npos && out.size() - dot <= 16 ? out.substr(dot) : "";
+        size_t cut = 200 - ext.size();
+        while (cut > 0 && (static_cast<unsigned char>(out[cut]) & 0xC0) == 0x80) --cut;
+        out = out.substr(0, cut) + ext;
+    }
     return out;
 }
+static void downloads_changed(Browser *b);
 
 static gboolean on_download_destination(WebKitDownload *download, const char *suggested, gpointer data) {
     Browser *b = static_cast<Browser *>(data);
     const char *ext_name = static_cast<const char *>(g_object_get_data(G_OBJECT(download), "reed-suggested-name"));
     std::string filename = safe_filename(ext_name && *ext_name ? ext_name : suggested);
     std::string path = b->download_dir + "/" + filename;
-    for (int n = 1; g_file_test(path.c_str(), G_FILE_TEST_EXISTS); ++n) {
+    auto taken = [b](const std::string &p) {  // on disk, or promised to a download that has not written anything yet
+        return g_file_test(p.c_str(), G_FILE_TEST_EXISTS) || std::any_of(b->downloads.begin(), b->downloads.end(), [&](const auto &d) { return d.second == p; });
+    };
+    for (int n = 1; taken(path); ++n) {
         size_t dot = filename.find_last_of('.');
         std::string stem = dot == std::string::npos ? filename : filename.substr(0, dot);
         std::string ext = dot == std::string::npos ? "" : filename.substr(dot);
@@ -500,6 +557,7 @@ static gboolean on_download_destination(WebKitDownload *download, const char *su
     webkit_download_set_destination(download, path.c_str());
     b->downloads[download] = path;
     set_status(b, "Downloading " + filename);
+    downloads_changed(b);
     return TRUE;
 }
 
@@ -513,20 +571,23 @@ static void on_download_finished(WebKitDownload *download, gpointer data) {
             b->store.add_download(base ? base : "download", it->second, "complete");
         g_free(base);
         b->downloads.erase(it);
+        downloads_changed(b);
     }
 }
 
 static void on_download_failed(WebKitDownload *download, GError *error, gpointer data) {
     Browser *b = static_cast<Browser *>(data);
     std::string message = error ? error->message : "unknown error";
-    set_status(b, "Download failed: " + message);
+    const bool cancelled = g_error_matches(error, WEBKIT_DOWNLOAD_ERROR, WEBKIT_DOWNLOAD_ERROR_CANCELLED_BY_USER);
+    set_status(b, cancelled ? "Download cancelled." : "Download failed: " + message);
     auto it = b->downloads.find(download);
     if (it != b->downloads.end()) {
         gchar *base = g_path_get_basename(it->second.c_str());
         if (!GPOINTER_TO_INT(g_object_get_data(G_OBJECT(download), "reedbrowser-private")))
-            b->store.add_download(base ? base : "download", it->second, "failed");
+            b->store.add_download(base ? base : "download", it->second, cancelled ? "cancelled" : "failed");
         g_free(base);
         b->downloads.erase(it);
+        downloads_changed(b);
     }
 }
 
@@ -623,6 +684,24 @@ static void start_filter_lists(Browser *b) {
     b->filters->start();
 }
 
+// Progress line and Reload/Stop always describe the tab on screen, never one loading in the background.
+static void update_load_ui(Browser *b) {
+    Tab *tab = active_tab(b);
+    if (!tab || !b->progress || !b->reload_btn) return;
+    const bool loading = webkit_web_view_is_loading(tab->view);
+    gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(b->progress), std::clamp(webkit_web_view_get_estimated_load_progress(tab->view), 0.05, 1.0));
+    gtk_widget_set_visible(b->progress, loading);
+    gtk_button_set_icon_name(GTK_BUTTON(b->reload_btn), loading ? "process-stop-symbolic" : "view-refresh-symbolic");
+    gtk_widget_set_tooltip_text(b->reload_btn, loading ? "Stop loading (Esc)" : "Reload (Ctrl+R)");
+}
+// Site icon, or a still "loading" icon: an animated spinner redraws all the time, which costs too much without a GPU.
+static void update_tab_icon(Tab *tab) {
+    GdkTexture *icon = webkit_web_view_get_favicon(tab->view);
+    if (webkit_web_view_is_loading(tab->view)) gtk_image_set_from_icon_name(GTK_IMAGE(tab->favicon), "content-loading-symbolic");
+    else if (icon && !tab->error_page) gtk_image_set_from_paintable(GTK_IMAGE(tab->favicon), GDK_PAINTABLE(icon));
+    else gtk_image_set_from_icon_name(GTK_IMAGE(tab->favicon), tab->error_page ? "dialog-warning-symbolic" : tab->private_mode ? "security-high-symbolic" : "web-browser-symbolic");
+}
+
 static void on_title_changed(GObject *object, GParamSpec *, gpointer data) {
     Tab *tab = static_cast<Tab *>(data);
     const char *title = webkit_web_view_get_title(WEBKIT_WEB_VIEW(object));
@@ -646,12 +725,16 @@ static void on_load_changed(WebKitWebView *view, WebKitLoadEvent event, gpointer
     Tab *tab = static_cast<Tab *>(data);
     Browser *b = tab->browser;
     if (event == WEBKIT_LOAD_STARTED) {
-        gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(b->progress), 0.05);
-        gtk_widget_set_visible(b->progress, TRUE);
+        tab->committed = false;
         if (b->ext && !tab->private_mode) b->ext->tab_updated(tab->id, "loading", "", "");
     } else if (event == WEBKIT_LOAD_COMMITTED) {
+        tab->committed = true;
+        tab->error_page = tab->error_pending;
+        tab->error_pending = false;
         const char *uri = webkit_web_view_get_uri(view);
         tab->uri = uri ? uri : "";
+        if (b->perm_request && GPOINTER_TO_INT(g_object_get_data(G_OBJECT(b->perm_bar), "tab-id")) == tab->id &&
+            origin_of(tab->uri) != b->perm_origin) perm_finish(b, false, false);  // the site that asked is gone
         if (b->ext && !tab->private_mode && uri) b->ext->tab_committed(tab->id, public_uri(uri));
         if (uri && (starts_with(uri, "http://") || starts_with(uri, "https://"))) {
             double z = tab->private_mode ? 1.0 : b->store.zoom_for(host_of(uri));  // remembered per site
@@ -659,25 +742,25 @@ static void on_load_changed(WebKitWebView *view, WebKitLoadEvent event, gpointer
         }
         if (active_tab(b) == tab) update_chrome(b, tab);
     } else if (event == WEBKIT_LOAD_FINISHED) {
-        gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(b->progress), 1.0);
-        gtk_widget_set_visible(b->progress, FALSE);
         const char *uri = webkit_web_view_get_uri(view);
         const char *title = webkit_web_view_get_title(view);
-        if (!tab->private_mode && !tab->error_page && uri && (starts_with(uri, "http://") || starts_with(uri, "https://")))
+        if (tab->committed && !tab->private_mode && !tab->error_page && uri && (starts_with(uri, "http://") || starts_with(uri, "https://")))
             b->store.record_visit(title ? title : uri, uri);
         tab->uri = uri ? uri : "";
         update_tab_label(tab);
         if (b->ext && !tab->private_mode) b->ext->tab_updated(tab->id, "complete", public_uri(uri), "");
         if (active_tab(b) == tab) update_chrome(b, tab);
-        set_status(b, tab->private_mode ? "Private browsing" : "Ready");
     }
 }
 
-static void on_progress(GObject *object, GParamSpec *, gpointer data) {
+static void on_progress(GObject *, GParamSpec *, gpointer data) {
     Tab *tab = static_cast<Tab *>(data);
-    if (active_tab(tab->browser) != tab) return;
-    double progress = webkit_web_view_get_estimated_load_progress(WEBKIT_WEB_VIEW(object));
-    gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(tab->browser->progress), std::clamp(progress, 0.0, 1.0));
+    if (active_tab(tab->browser) == tab) update_load_ui(tab->browser);
+}
+static void on_is_loading(GObject *, GParamSpec *, gpointer data) {
+    Tab *tab = static_cast<Tab *>(data);
+    update_tab_icon(tab);
+    if (active_tab(tab->browser) == tab) update_load_ui(tab->browser);
 }
 
 // ---- site permissions: an info bar asks; answers are remembered per origin (not in private tabs) ----
@@ -753,7 +836,7 @@ static gboolean on_permission(WebKitWebView *view, WebKitPermissionRequest *requ
     gtk_label_set_text(GTK_LABEL(b->perm_label), text.c_str());
     gtk_widget_set_visible(b->perm_remember, !tab->private_mode);
     gtk_check_button_set_active(GTK_CHECK_BUTTON(b->perm_remember), TRUE);
-    gtk_revealer_set_reveal_child(GTK_REVEALER(b->perm_bar), TRUE);
+    sync_permission_bar(b);
     return TRUE;
 }
 // navigator.permissions.query(): report what we would do without asking.
@@ -771,26 +854,73 @@ static gboolean on_query_permission(WebKitWebView *view, WebKitPermissionStateQu
     return FALSE;
 }
 
-static gboolean on_load_failed(WebKitWebView *, WebKitLoadEvent, const char *, GError *error, gpointer data) {
+static gboolean on_load_failed(WebKitWebView *, WebKitLoadEvent, const char *failing_uri, GError *error, gpointer data) {
     Tab *tab = static_cast<Tab *>(data);
-    set_status(tab->browser, std::string("Page load failed: ") + (error ? error->message : "unknown error"));
-    return FALSE;
+    Browser *b = tab->browser;
+    // Not failures: stopped by the user, turned into a download, or handed to the media player.
+    if (g_error_matches(error, WEBKIT_NETWORK_ERROR, WEBKIT_NETWORK_ERROR_CANCELLED) ||
+        g_error_matches(error, WEBKIT_POLICY_ERROR, WEBKIT_POLICY_ERROR_FRAME_LOAD_INTERRUPTED_BY_POLICY_CHANGE) ||
+        g_error_matches(error, WEBKIT_MEDIA_ERROR, WEBKIT_MEDIA_ERROR_WILL_HANDLE_LOAD)) return TRUE;
+    const std::string uri = failing_uri ? failing_uri : "", host = host_of(uri);
+    std::string advice = "Check the address and your internet connection, then try again.";
+    if (error && error->domain == G_RESOLVER_ERROR) advice = "No server with this name was found. Check the address for typing mistakes, and check that you are online.";
+    else if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CONNECTION_REFUSED)) advice = "The server is there, but does not accept connections right now. It may be down for a moment.";
+    else if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT)) advice = "The server took too long to answer. It may be busy; try again in a moment.";
+    show_message_page(tab, message_page(b, "This page could not be opened",
+        "<p><code>" + html_escape(host.empty() ? uri.substr(0, 300) : host) + "</code></p><p>" + advice + "</p><p class=muted>" +
+        html_escape(error ? error->message : "Unknown error") + "</p>" + page_button(b, "retry", "Try again", true) + page_button(b, "back", "Go back", false)), uri);
+    tab->uri = uri;
+    return TRUE;
 }
 
 static void on_process_terminated(WebKitWebView *, WebKitWebProcessTerminationReason reason, gpointer data) {
     Tab *tab = static_cast<Tab *>(data);
-    const char *why = reason == WEBKIT_WEB_PROCESS_CRASHED ? "crashed" :
-                      reason == WEBKIT_WEB_PROCESS_EXCEEDED_MEMORY_LIMIT ? "exceeded its memory limit" : "was terminated";
-    set_status(tab->browser, std::string("A page renderer ") + why + ". Reload the tab to continue.");
+    Browser *b = tab->browser;
+    if (reason == WEBKIT_WEB_PROCESS_TERMINATED_BY_API) return;
+    if (active_tab(b) != tab) {  // costs no memory until the user looks at it; then it loads again
+        if (!tab->uri.empty() && !is_home_uri(tab->uri.c_str())) tab->needs_load = true;
+        return;
+    }
+    const std::string uri = tab->uri;
+    show_message_page(tab, message_page(b, "This page stopped working", std::string("<p>") +
+        (reason == WEBKIT_WEB_PROCESS_EXCEEDED_MEMORY_LIMIT ? "It used more memory than one page may use, so it was closed to keep the computer responsive."
+                                                            : "The process that shows this page crashed.") +
+        " Your other tabs are not affected.</p>" + page_button(b, "retry", "Load it again", true) + page_button(b, "back", "Go back", false)), uri);
 }
-
-static WebKitWebView *create_tab(Browser *b, bool private_mode, const std::string &uri, bool background, WebKitWebView *related = nullptr);
 
 // window.open() / target=_blank: WebKit needs a view *related* to the opener (same web process,
 // window.opener works) that is returned unloaded; WebKit then navigates it itself.
 static WebKitWebView *on_create_view(WebKitWebView *view, WebKitNavigationAction *, gpointer data) {
     Tab *tab = static_cast<Tab *>(data);
     return create_tab(tab->browser, tab->private_mode, "", false, view);
+}
+
+// After a tab change the keyboard belongs to the page, or to the address bar on an empty tab. Done when idle:
+// GtkNotebook moves the focus to the tab itself after "switch-page".
+static void focus_content(Browser *b, bool address) {
+    b->want_address = b->want_address || address;
+    if (b->focus_idle) return;
+    b->focus_idle = g_idle_add(+[](gpointer d) -> gboolean {
+        auto *br = static_cast<Browser *>(d);
+        br->focus_idle = 0;
+        const bool want = br->want_address;
+        br->want_address = false;
+        Tab *t = active_tab(br);
+        if (!t || !br->window || gtk_revealer_get_reveal_child(GTK_REVEALER(br->find_revealer))) return G_SOURCE_REMOVE;
+        if (want || t->home_nav || shows_home(t)) { if (!br->address_focused) gtk_widget_grab_focus(br->address); }
+        else gtk_widget_grab_focus(GTK_WIDGET(t->view));
+        return G_SOURCE_REMOVE;
+    }, b);
+}
+static void open_new_tab(Browser *b, bool private_mode) {
+    create_tab(b, private_mode, "", false);
+    focus_content(b, true);
+    if (private_mode) set_status(b, "Private tab: history and site data are not saved.");
+}
+// The question belongs to one tab; showing it over another site would be misleading.
+static void sync_permission_bar(Browser *b) {
+    Tab *t = active_tab(b);
+    if (b->perm_bar) gtk_revealer_set_reveal_child(GTK_REVEALER(b->perm_bar), b->perm_request && t && GPOINTER_TO_INT(g_object_get_data(G_OBJECT(b->perm_bar), "tab-id")) == t->id);
 }
 
 static void on_switch_page(GtkNotebook *, GtkWidget *, guint, gpointer data) {
@@ -810,6 +940,9 @@ static void on_switch_page(GtkNotebook *, GtkWidget *, guint, gpointer data) {
             if (!pending.empty()) webkit_web_view_load_uri(tab->view, pending.c_str());
         }
         update_chrome(b, tab);
+        update_load_ui(b);
+        sync_permission_bar(b);
+        focus_content(b, false);
         if (b->ext && !tab->private_mode) b->ext->tab_activated(tab->id);
     }
 }
@@ -845,6 +978,62 @@ static void on_close_tab(GtkButton *, gpointer data) {
     close_tab(tab->browser, tab);
 }
 
+// ---- right-click menu of a tab
+struct TabAction { Browser *b; int id; int what; };
+enum { kTabReload, kTabMute, kTabClose, kTabCloseOthers, kTabReopen };
+static gboolean run_tab_action(gpointer p) {
+    std::unique_ptr<TabAction> a(static_cast<TabAction *>(p));
+    Browser *b = a->b;
+    auto find = [&]() -> Tab * { for (auto &t : b->tabs) if (t->id == a->id) return t.get(); return nullptr; };  // it may be gone by now
+    if (a->what == kTabReopen) { reopen_closed_tab(b); return G_SOURCE_REMOVE; }
+    Tab *tab = find();
+    if (!tab) return G_SOURCE_REMOVE;
+    if (a->what == kTabReload) { if (!tab->needs_load) { if (tab->error_page && !tab->uri.empty()) webkit_web_view_load_uri(tab->view, tab->uri.c_str()); else webkit_web_view_reload(tab->view); } }
+    else if (a->what == kTabMute) webkit_web_view_set_is_muted(tab->view, !webkit_web_view_get_is_muted(tab->view));
+    else if (a->what == kTabClose) close_tab(b, tab);
+    else if (a->what == kTabCloseOthers) {
+        std::vector<int> others;
+        for (auto &t : b->tabs) if (t->id != a->id) others.push_back(t->id);
+        gtk_notebook_set_current_page(GTK_NOTEBOOK(b->notebook), gtk_notebook_page_num(GTK_NOTEBOOK(b->notebook), GTK_WIDGET(tab->view)));
+        for (int id : others) for (auto &t : b->tabs) if (t->id == id) { close_tab(b, t.get()); break; }
+    }
+    return G_SOURCE_REMOVE;
+}
+static void show_tab_menu(Tab *tab, double x, double y) {
+    GtkWidget *pop = gtk_popover_new(), *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_popover_set_has_arrow(GTK_POPOVER(pop), FALSE);
+    gtk_popover_set_child(GTK_POPOVER(pop), box);
+    gtk_widget_set_halign(pop, GTK_ALIGN_START);
+    auto add = [&](const char *text, int what, bool enabled) {
+        GtkWidget *item = gtk_button_new_with_label(text);
+        gtk_widget_add_css_class(item, "flat");
+        gtk_label_set_xalign(GTK_LABEL(gtk_button_get_child(GTK_BUTTON(item))), 0);
+        gtk_widget_set_sensitive(item, enabled);
+        g_object_set_data_full(G_OBJECT(item), "action", new TabAction{tab->browser, tab->id, what}, +[](gpointer p) { delete static_cast<TabAction *>(p); });
+        g_signal_connect(item, "clicked", G_CALLBACK(+[](GtkButton *bt, gpointer) {
+            auto *copy = new TabAction(*static_cast<TabAction *>(g_object_get_data(G_OBJECT(bt), "action")));
+            gtk_popover_popdown(GTK_POPOVER(gtk_widget_get_ancestor(GTK_WIDGET(bt), GTK_TYPE_POPOVER)));
+            g_idle_add(run_tab_action, copy);  // after the menu is gone: the action may destroy the tab it hangs on
+        }), nullptr);
+        gtk_box_append(GTK_BOX(box), item);
+    };
+    add("Reload tab", kTabReload, !tab->needs_load);
+    add(webkit_web_view_get_is_muted(tab->view) ? "Unmute tab" : "Mute tab", kTabMute, true);
+    add("Close tab", kTabClose, true);
+    add("Close other tabs", kTabCloseOthers, tab->browser->tabs.size() > 1);
+    add("Reopen closed tab", kTabReopen, !tab->browser->closed_uris.empty());
+    GtkWidget *notebook = tab->browser->notebook;  // not the tab: its buttons are dimmed, and the menu may close it
+    graphene_point_t from = GRAPHENE_POINT_INIT(static_cast<float>(x), static_cast<float>(y)), to = from;
+    if (!gtk_widget_compute_point(tab->tab_label, notebook, &from, &to)) { g_object_ref_sink(pop); g_object_unref(pop); return; }
+    gtk_widget_set_parent(pop, notebook);
+    g_signal_connect(pop, "closed", G_CALLBACK(+[](GtkPopover *p, gpointer) {
+        g_idle_add_full(G_PRIORITY_HIGH_IDLE, +[](gpointer w) -> gboolean { if (gtk_widget_get_parent(GTK_WIDGET(w))) gtk_widget_unparent(GTK_WIDGET(w)); return G_SOURCE_REMOVE; }, g_object_ref(p), g_object_unref);
+    }), nullptr);
+    GdkRectangle at{static_cast<int>(to.x), static_cast<int>(to.y), 1, 1};
+    gtk_popover_set_pointing_to(GTK_POPOVER(pop), &at);
+    gtk_popover_popup(GTK_POPOVER(pop));
+}
+
 static GtkWidget *make_tab_label(Tab *tab) {
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 5);
     tab->favicon = gtk_image_new_from_icon_name(tab->private_mode ? "security-high-symbolic" : "web-browser-symbolic");
@@ -863,7 +1052,7 @@ static GtkWidget *make_tab_label(Tab *tab) {
         Tab *t = static_cast<Tab *>(d);
         webkit_web_view_set_is_muted(t->view, !webkit_web_view_get_is_muted(t->view));
     }), tab);
-    gtk_widget_set_size_request(box, 158, 32);
+    gtk_widget_set_size_request(box, 176, 28);
     GtkWidget *close = gtk_button_new_from_icon_name("window-close-symbolic");
     gtk_widget_add_css_class(close, "flat");
     gtk_widget_add_css_class(close, "circular");
@@ -874,15 +1063,23 @@ static GtkWidget *make_tab_label(Tab *tab) {
     gtk_box_append(GTK_BOX(box), close);
     g_signal_connect(close, "clicked", G_CALLBACK(on_close_tab), tab);
     tab->tab_label = box;
+    GtkGesture *click = gtk_gesture_click_new();
+    gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(click), 0);  // any button; the left one stays with GtkNotebook
+    g_signal_connect(click, "pressed", G_CALLBACK(+[](GtkGestureClick *g, int, double x, double y, gpointer d) {
+        if (gtk_gesture_single_get_current_button(GTK_GESTURE_SINGLE(g)) != GDK_BUTTON_SECONDARY) return;
+        gtk_gesture_set_state(GTK_GESTURE(g), GTK_EVENT_SEQUENCE_CLAIMED);
+        show_tab_menu(static_cast<Tab *>(d), x, y);
+    }), tab);
+    g_signal_connect(click, "released", G_CALLBACK(+[](GtkGestureClick *g, int, double, double, gpointer d) {
+        if (gtk_gesture_single_get_current_button(GTK_GESTURE_SINGLE(g)) != GDK_BUTTON_MIDDLE) return;
+        auto *t = static_cast<Tab *>(d);
+        g_idle_add(run_tab_action, new TabAction{t->browser, t->id, kTabClose});
+    }), tab);
+    gtk_widget_add_controller(box, GTK_EVENT_CONTROLLER(click));
     return box;
 }
 
-static void on_favicon(GObject *object, GParamSpec *, gpointer data) {
-    Tab *tab = static_cast<Tab *>(data);
-    GdkTexture *icon = webkit_web_view_get_favicon(WEBKIT_WEB_VIEW(object));
-    if (icon) gtk_image_set_from_paintable(GTK_IMAGE(tab->favicon), GDK_PAINTABLE(icon));
-    else gtk_image_set_from_icon_name(GTK_IMAGE(tab->favicon), tab->private_mode ? "security-high-symbolic" : "web-browser-symbolic");
-}
+static void on_favicon(GObject *, GParamSpec *, gpointer data) { update_tab_icon(static_cast<Tab *>(data)); }
 static void on_audio(GObject *object, GParamSpec *, gpointer data) {
     Tab *tab = static_cast<Tab *>(data);
     WebKitWebView *v = WEBKIT_WEB_VIEW(object);
@@ -895,13 +1092,14 @@ static void on_mouse_target(WebKitWebView *, WebKitHitTestResult *hit, guint, gp
     Tab *tab = static_cast<Tab *>(data);
     Browser *b = tab->browser;
     const char *link = webkit_hit_test_result_context_is_link(hit) ? webkit_hit_test_result_get_link_uri(hit) : nullptr;
-    if (link && *link) { b->hover_link = link; set_status(b, link); }
-    else if (!b->hover_link.empty()) { b->hover_link.clear(); set_status(b, tab->private_mode ? "Private browsing" : "Ready"); }
+    if (link && *link) { b->hover_link = link; set_status(b, link, true); }
+    else if (!b->hover_link.empty()) { b->hover_link.clear(); set_status(b, ""); }
 }
 // The page asked for full screen (video, games): hide the browser chrome until it leaves.
 static void set_web_fullscreen(Browser *b, bool on) {
     b->web_fullscreen = on;
-    for (GtkWidget *w : {b->toolbar, b->status}) if (w) gtk_widget_set_visible(w, !on);
+    if (b->toolbar) gtk_widget_set_visible(b->toolbar, !on);
+    if (on) set_status(b, "");
     if (b->bookmark_bar) gtk_widget_set_visible(b->bookmark_bar, !on && b->store.meta("bookmark_bar") == "1");
     if (b->notebook) gtk_notebook_set_show_tabs(GTK_NOTEBOOK(b->notebook), !on);
 }
@@ -991,6 +1189,7 @@ static WebKitWebView *create_tab(Browser *b, bool private_mode, const std::strin
     g_signal_connect(tab->view, "notify::title", G_CALLBACK(on_title_changed), tab);
     g_signal_connect(tab->view, "notify::uri", G_CALLBACK(on_uri_changed), tab);
     g_signal_connect(tab->view, "notify::estimated-load-progress", G_CALLBACK(on_progress), tab);
+    g_signal_connect(tab->view, "notify::is-loading", G_CALLBACK(on_is_loading), tab);
     g_signal_connect(tab->view, "notify::favicon", G_CALLBACK(on_favicon), tab);
     g_signal_connect(tab->view, "notify::is-playing-audio", G_CALLBACK(on_audio), tab);
     g_signal_connect(tab->view, "notify::is-muted", G_CALLBACK(on_audio), tab);
@@ -1154,13 +1353,18 @@ static void on_back(GtkButton *, gpointer data) {
 static void on_forward(GtkButton *, gpointer data) {
     Browser *b = static_cast<Browser *>(data); if (auto *t = active_tab(b)) webkit_web_view_go_forward(t->view);
 }
+// A page of ours has no address to reload; the one that failed does.
+static void reload_tab(Tab *t) {
+    if (t->error_page && !t->uri.empty()) webkit_web_view_load_uri(t->view, t->uri.c_str()); else webkit_web_view_reload(t->view);
+}
+static void reload_or_stop(Tab *t) { if (webkit_web_view_is_loading(t->view)) webkit_web_view_stop_loading(t->view); else reload_tab(t); }
 static void on_reload(GtkButton *, gpointer data) {
-    Browser *b = static_cast<Browser *>(data); if (auto *t = active_tab(b)) webkit_web_view_reload(t->view);
+    Browser *b = static_cast<Browser *>(data); if (auto *t = active_tab(b)) reload_or_stop(t);
 }
 static void on_home(GtkButton *, gpointer data) {
     Browser *b = static_cast<Browser *>(data); if (auto *t = active_tab(b)) load_home(t);
 }
-static void on_new_tab(GtkButton *, gpointer data) { create_tab(static_cast<Browser *>(data), false, "", false); }
+static void on_new_tab(GtkButton *, gpointer data) { open_new_tab(static_cast<Browser *>(data), false); }
 
 static void toggle_bookmark(Browser *b) {
     Tab *tab = active_tab(b);
@@ -1260,6 +1464,12 @@ static void select_tab_index(Browser *b, int n) {  // Ctrl+1..8, Ctrl+9 = last
     gtk_notebook_set_current_page(GTK_NOTEBOOK(b->notebook), n == 9 ? count - 1 : std::min(n - 1, count - 1));
 }
 
+static bool is_reserved_key(guint keyval, GdkModifierType state) {
+    const guint k = gdk_keyval_to_lower(keyval);
+    return (state & GDK_CONTROL_MASK) && !(state & GDK_ALT_MASK) &&
+           (k == GDK_KEY_t || k == GDK_KEY_w || k == GDK_KEY_l || k == GDK_KEY_n || k == GDK_KEY_q ||
+            keyval == GDK_KEY_Tab || keyval == GDK_KEY_ISO_Left_Tab || keyval == GDK_KEY_Page_Up || keyval == GDK_KEY_Page_Down);
+}
 static gboolean on_key_pressed(GtkEventControllerKey *, guint keyval, guint, GdkModifierType state, gpointer data) {
     Browser *b = static_cast<Browser *>(data);
     const bool ctrl = (state & GDK_CONTROL_MASK) != 0;
@@ -1268,9 +1478,7 @@ static gboolean on_key_pressed(GtkEventControllerKey *, guint keyval, guint, Gdk
     Tab *tab = active_tab(b);
     const guint k = gdk_keyval_to_lower(keyval);
     // Extension shortcuts (manifest "commands") win over built-in ones, like Firefox, except a reserved few.
-    const bool reserved = ctrl && !alt && (k == GDK_KEY_t || k == GDK_KEY_w || k == GDK_KEY_l || k == GDK_KEY_n || k == GDK_KEY_q ||
-                                           keyval == GDK_KEY_Tab || keyval == GDK_KEY_ISO_Left_Tab || keyval == GDK_KEY_Page_Up || keyval == GDK_KEY_Page_Down);
-    if (!reserved && b->ext && tab && !tab->private_mode && b->ext->handle_key(keyval, state, tab->id)) return TRUE;
+    if (!is_reserved_key(keyval, state) && b->ext && tab && !tab->private_mode && b->ext->handle_key(keyval, state, tab->id)) return TRUE;
     if (ctrl && (k == GDK_KEY_l) && !shift) { gtk_widget_grab_focus(b->address); gtk_editable_select_region(GTK_EDITABLE(b->address), 0, -1); return TRUE; }
     if (alt && keyval == GDK_KEY_d) { gtk_widget_grab_focus(b->address); gtk_editable_select_region(GTK_EDITABLE(b->address), 0, -1); return TRUE; }
     if (ctrl && shift && k == GDK_KEY_t) { reopen_closed_tab(b); return TRUE; }
@@ -1278,7 +1486,7 @@ static gboolean on_key_pressed(GtkEventControllerKey *, guint keyval, guint, Gdk
     if (ctrl && shift && k == GDK_KEY_i) { show_devtools(b); return TRUE; }
     if (keyval == GDK_KEY_F12) { show_devtools(b); return TRUE; }
     if (ctrl && shift && k == GDK_KEY_r) { if (tab) webkit_web_view_reload_bypass_cache(tab->view); return TRUE; }
-    if (ctrl && shift && k == GDK_KEY_n) { create_tab(b, true, "", false); set_status(b, "Private tab: history and site data are not saved."); return TRUE; }
+    if (ctrl && shift && k == GDK_KEY_n) { open_new_tab(b, true); return TRUE; }
     if (ctrl && shift && k == GDK_KEY_o) { show_bookmark_manager(b); return TRUE; }
     if (ctrl && shift && k == GDK_KEY_y) { show_downloads(b); return TRUE; }
     if (ctrl && shift && k == GDK_KEY_a) { show_extension_manager(b); return TRUE; }
@@ -1288,9 +1496,10 @@ static gboolean on_key_pressed(GtkEventControllerKey *, guint keyval, guint, Gdk
     if (ctrl && !shift && k == GDK_KEY_m && tab) { webkit_web_view_set_is_muted(tab->view, !webkit_web_view_get_is_muted(tab->view)); return TRUE; }
     if (keyval == GDK_KEY_F11) { toggle_fullscreen(b); return TRUE; }
     if (ctrl && !shift && k == GDK_KEY_j) { show_downloads(b); return TRUE; }
-    if (ctrl && !shift && k == GDK_KEY_t) { create_tab(b, false, "", false); return TRUE; }
+    if (ctrl && !shift && k == GDK_KEY_t) { open_new_tab(b, false); return TRUE; }
     if (ctrl && !shift && (k == GDK_KEY_w || keyval == GDK_KEY_F4)) { if (tab) close_tab(b, tab); return TRUE; }
-    if (ctrl && !shift && k == GDK_KEY_r) { if (tab) webkit_web_view_reload(tab->view); return TRUE; }
+    if (ctrl && !shift && k == GDK_KEY_r) { if (tab) reload_tab(tab); return TRUE; }
+    if (ctrl && !shift && k == GDK_KEY_q) { gtk_window_close(GTK_WINDOW(b->window)); return TRUE; }
     if (ctrl && !shift && k == GDK_KEY_d) { toggle_bookmark(b); return TRUE; }
     if (ctrl && !shift && k == GDK_KEY_f) { show_find(b); return TRUE; }
     if (ctrl && !shift && k == GDK_KEY_comma) { show_settings(b); return TRUE; }
@@ -1309,7 +1518,7 @@ static gboolean on_key_pressed(GtkEventControllerKey *, guint keyval, guint, Gdk
     if (alt && keyval == GDK_KEY_Left) { if (tab && webkit_web_view_can_go_back(tab->view)) webkit_web_view_go_back(tab->view); return TRUE; }
     if (alt && keyval == GDK_KEY_Right) { if (tab && webkit_web_view_can_go_forward(tab->view)) webkit_web_view_go_forward(tab->view); return TRUE; }
     if (alt && keyval == GDK_KEY_Home) { if (tab) load_home(tab); return TRUE; }
-    if (keyval == GDK_KEY_F5) { if (tab) { if (ctrl) webkit_web_view_reload_bypass_cache(tab->view); else webkit_web_view_reload(tab->view); } return TRUE; }
+    if (keyval == GDK_KEY_F5) { if (tab) { if (ctrl) webkit_web_view_reload_bypass_cache(tab->view); else reload_tab(tab); } return TRUE; }
     if (keyval == GDK_KEY_Escape) {
         // Only take Escape when we have a use for it; pages need it for their own dialogs and players.
         bool used = false;
@@ -1349,10 +1558,10 @@ static void apply_custom_css(Browser *b) {
     if (!gdk_display_get_default()) return;
     char *css = g_strdup_printf(
         "button.suggested-action, button:checked { background:%s; color:white; }"
-        ".toolbar button:hover, .notebook tab:checked { border-color:%s; }"
+        ".toolbar button:hover { border-color:%s; } .notebook > header tab:checked { box-shadow:inset 3px 0 %s; } .load-progress progress { background:%s; }"
         ".address-entry:focus-within { border-color:%s; box-shadow:0 0 0 2px alpha(%s,.22); }"
         ".toolbar { font-size:%d%%; }",
-        b->accent.c_str(), b->accent.c_str(), b->accent.c_str(), b->accent.c_str(), b->ui_font_size);
+        b->accent.c_str(), b->accent.c_str(), b->accent.c_str(), b->accent.c_str(), b->accent.c_str(), b->accent.c_str(), b->ui_font_size);
     // One provider, reloaded in place. Adding a new provider per change piled up dozens of them
     // (every tick of the text-size slider) and kept every old accent rule alive.
     static GtkCssProvider *provider = nullptr;
@@ -1631,11 +1840,14 @@ static void show_settings(Browser *b) {
         GtkWidget *clear = gtk_button_new_with_label("Clear history, cookies and cache…"); gtk_widget_set_halign(clear, GTK_ALIGN_START);
         g_signal_connect(clear, "clicked", G_CALLBACK(+[](GtkButton *, gpointer d) {
             Browser *br = static_cast<Browser *>(d);
-            br->store.clear_history();
-            WebKitWebsiteDataManager *dm = webkit_network_session_get_website_data_manager(br->normal_session);
-            webkit_website_data_manager_clear(dm, WEBKIT_WEBSITE_DATA_ALL, 0, nullptr, nullptr, nullptr);
-            refresh_home_tabs(br);
-            set_status(br, "Browsing data cleared.");
+            ask_user(br, "Clear browsing data?", "This removes the history, cookies and cached files, and signs you out of websites. It cannot be undone.", [br](bool yes) {
+                if (!yes) return;
+                br->store.clear_history();
+                WebKitWebsiteDataManager *dm = webkit_network_session_get_website_data_manager(br->normal_session);
+                webkit_website_data_manager_clear(dm, WEBKIT_WEBSITE_DATA_ALL, 0, nullptr, nullptr, nullptr);
+                refresh_home_tabs(br);
+                set_status(br, "Browsing data cleared.");
+            }, "Clear data", "Cancel");
         }), b);
         gtk_box_append(GTK_BOX(privacy), clear);
     }
@@ -2089,6 +2301,15 @@ static void handle_reed_uri(Browser *b, WebKitWebView *view, const std::string &
         return;
     }
     if (!shows_home(tab)) return;  // only our own local page
+    if (starts_with(uri, "reed://search?")) {  // the search box: same rules as the address bar, so addresses open directly
+        GHashTable *form = g_uri_parse_params(uri.c_str() + strlen("reed://search?"), -1, "&", G_URI_PARAMS_WWW_FORM, nullptr);
+        const char *token = form ? static_cast<const char *>(g_hash_table_lookup(form, "t")) : nullptr;
+        const char *text = form ? static_cast<const char *>(g_hash_table_lookup(form, "q")) : nullptr;
+        const std::string target = token && text && b->home_token == token ? normalize_input(text) : "";
+        if (form) g_hash_table_unref(form);
+        if (!target.empty()) webkit_web_view_load_uri(view, target.c_str());
+        return;
+    }
     auto q = uri.find("?t=");
     if (q == std::string::npos || uri.substr(q + 3) != b->home_token) return;
     std::string path = uri.substr(7, q - 7), action = path.substr(0, path.find('/'));
@@ -2109,6 +2330,32 @@ static void set_site_user_agent(WebKitWebView *view, const std::string &uri) {
     else if (!amo && has && !uri.empty() && uri.rfind("http", 0) == 0) webkit_settings_set_user_agent(st, nullptr);
 }
 
+// mailto:, tel:, magnet: ... belong to other programs. Ask first: such a link starts a program with text chosen by the site.
+static bool open_external(Browser *b, const std::string &uri, bool user_gesture) {
+    static const std::set<std::string> ours = {"http", "https", "file", "about", "data", "blob", "javascript", "moz-extension", "ws", "wss",
+                                               "ftp", "resource", "webkit", "webkit-pdfjs-viewer", "view-source"};
+    char *raw = g_uri_parse_scheme(uri.c_str());
+    if (!raw) return false;
+    char *low = g_ascii_strdown(raw, -1);
+    const std::string scheme = low;
+    g_free(raw); g_free(low);
+    if (ours.count(scheme)) return false;
+    if (!user_gesture) { set_status(b, "Blocked: the page tried to open another program (" + scheme + ")."); return true; }
+    GAppInfo *app = g_app_info_get_default_for_uri_scheme(scheme.c_str());
+    if (!app) { set_status(b, "No program is set up for “" + scheme + ":” links."); return true; }
+    const std::string name = g_app_info_get_display_name(app);
+    g_object_unref(app);
+    char *valid = g_utf8_make_valid(uri.c_str(), -1);
+    char *shown = g_utf8_strlen(valid, -1) > 200 ? g_utf8_substring(valid, 0, 200) : g_strdup(valid);
+    ask_user(b, "Open another program?", "This link opens in " + name + ":\n\n" + shown, [b, uri](bool yes) {
+        GError *e = nullptr;
+        if (yes && !g_app_info_launch_default_for_uri(uri.c_str(), nullptr, &e)) set_status(b, std::string("Could not open the link: ") + (e ? e->message : "unknown error"));
+        g_clear_error(&e);
+    }, "Open", "Cancel");
+    g_free(valid); g_free(shown);
+    return true;
+}
+
 static gboolean on_decide_policy(WebKitWebView *view, WebKitPolicyDecision *decision, WebKitPolicyDecisionType type, gpointer data) {
     Tab *tab = static_cast<Tab *>(data);
     Browser *b = tab->browser;
@@ -2123,7 +2370,7 @@ static gboolean on_decide_policy(WebKitWebView *view, WebKitPolicyDecision *deci
             // The new-tab page may load when we asked for it, or on back/forward/reload. A website cannot send a tab there.
             WebKitNavigationType nt = webkit_navigation_action_get_navigation_type(na);
             if (main_nav && is_home_uri(u) && (tab->home_nav || nt == WEBKIT_NAVIGATION_TYPE_BACK_FORWARD || nt == WEBKIT_NAVIGATION_TYPE_RELOAD)) {
-                tab->home_nav = tab->error_page = false;
+                tab->home_nav = tab->error_pending = false;
                 webkit_policy_decision_use(decision);
                 return TRUE;
             }
@@ -2135,8 +2382,9 @@ static gboolean on_decide_policy(WebKitWebView *view, WebKitPolicyDecision *deci
             handle_reed_uri(b, view, uri);
             return TRUE;
         }
+        if (open_external(b, uri, webkit_navigation_action_is_user_gesture(na))) { webkit_policy_decision_ignore(decision); return TRUE; }
         if (main_nav) {
-            tab->home_nav = tab->error_page = false;
+            tab->home_nav = tab->error_pending = false;
             // a newer choice in this tab replaces a page that is still waiting for the filter lists
             auto &held = b->held_loads;
             held.erase(std::remove_if(held.begin(), held.end(), [tab](const auto &h) { return h.first == tab->id; }), held.end());
@@ -2389,8 +2637,9 @@ static void rebuild_bookmark_bar(Browser *b) {
     for (auto &x : shown) {
         if (++n > 30) break;
         std::string label = x.title.empty() ? x.uri : x.title;
-        if (label.size() > 22) label = label.substr(0, 20) + "…";
         GtkWidget *btn = gtk_button_new_with_label(label.c_str());
+        gtk_label_set_ellipsize(GTK_LABEL(gtk_button_get_child(GTK_BUTTON(btn))), PANGO_ELLIPSIZE_END);
+        gtk_label_set_max_width_chars(GTK_LABEL(gtk_button_get_child(GTK_BUTTON(btn))), 22);
         gtk_widget_add_css_class(btn, "flat"); gtk_widget_set_tooltip_text(btn, x.uri.c_str());
         g_object_set_data_full(G_OBJECT(btn), "uri", g_strdup(x.uri.c_str()), g_free);
         g_signal_connect(btn, "clicked", G_CALLBACK(bar_open), b);
@@ -2431,84 +2680,194 @@ static void toggle_bookmark_bar(Browser *b) {
     set_status(b, now ? "Bookmarks bar hidden." : "Bookmarks bar shown.");
 }
 
-static void show_downloads(Browser *b) {
-    GtkWidget *win = gtk_window_new(); gtk_window_set_application(GTK_WINDOW(win), b->app);
-    gtk_window_set_transient_for(GTK_WINDOW(win), GTK_WINDOW(b->window));
-    gtk_window_set_title(GTK_WINDOW(win), "Downloads"); gtk_window_set_default_size(GTK_WINDOW(win), 620, 460);
-    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
-    gtk_widget_set_margin_start(root, 14); gtk_widget_set_margin_end(root, 14); gtk_widget_set_margin_top(root, 14); gtk_widget_set_margin_bottom(root, 14);
-    GtkWidget *list = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
-    GtkWidget *scroll = gtk_scrolled_window_new(); gtk_widget_set_vexpand(scroll, TRUE); gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), list);
-    for (auto &kv : b->downloads) {
-        GtkWidget *l = gtk_label_new(("⬇ In progress: " + kv.second).c_str()); gtk_widget_set_halign(l, GTK_ALIGN_START); gtk_label_set_ellipsize(GTK_LABEL(l), PANGO_ELLIPSIZE_MIDDLE);
-        gtk_box_append(GTK_BOX(list), l);
+static std::string download_progress_text(WebKitDownload *d) {
+    char *got = g_format_size(webkit_download_get_received_data_length(d));
+    WebKitURIResponse *r = webkit_download_get_response(d);
+    const guint64 total = r ? webkit_uri_response_get_content_length(r) : 0;
+    char *all = total ? g_format_size(total) : nullptr;
+    std::string out = all ? std::string(got) + " of " + all : got;
+    g_free(got); g_free(all);
+    return out;
+}
+static void downloads_tick(Browser *b) {
+    for (GtkWidget *row = gtk_widget_get_first_child(b->downloads_list); row; row = gtk_widget_get_next_sibling(row)) {
+        auto *d = static_cast<WebKitDownload *>(g_object_get_data(G_OBJECT(row), "download"));  // rows are rebuilt before it goes away
+        if (!d) continue;
+        gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(g_object_get_data(G_OBJECT(row), "bar")), std::clamp(webkit_download_get_estimated_progress(d), 0.0, 1.0));
+        gtk_label_set_text(GTK_LABEL(g_object_get_data(G_OBJECT(row), "text")), download_progress_text(d).c_str());
     }
-    auto rows = b->store.recent_downloads(100);
-    if (rows.empty() && b->downloads.empty()) { GtkWidget *l = gtk_label_new("No downloads yet."); gtk_widget_set_halign(l, GTK_ALIGN_START); gtk_box_append(GTK_BOX(list), l); }
-    for (auto &r : rows) {
-        GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-        GtkWidget *col = gtk_box_new(GTK_ORIENTATION_VERTICAL, 1); gtk_widget_set_hexpand(col, TRUE);
-        GtkWidget *n = gtk_label_new((r.name + (r.state == "failed" ? "  (failed)" : "")).c_str()); gtk_widget_set_halign(n, GTK_ALIGN_START); gtk_label_set_ellipsize(GTK_LABEL(n), PANGO_ELLIPSIZE_END);
-        GtkWidget *p = gtk_label_new(r.path.c_str()); gtk_widget_set_halign(p, GTK_ALIGN_START); gtk_widget_add_css_class(p, "dim-label"); gtk_label_set_ellipsize(GTK_LABEL(p), PANGO_ELLIPSIZE_MIDDLE);
-        gtk_box_append(GTK_BOX(col), n); gtk_box_append(GTK_BOX(col), p);
-        GtkWidget *open = gtk_button_new_with_label("Open"); GtkWidget *folder = gtk_button_new_with_label("Show in folder");
-        gtk_widget_set_sensitive(open, r.state != "failed" && g_file_test(r.path.c_str(), G_FILE_TEST_EXISTS));
-        g_object_set_data_full(G_OBJECT(open), "path", g_strdup(r.path.c_str()), g_free);
-        g_object_set_data_full(G_OBJECT(folder), "path", g_strdup(r.path.c_str()), g_free);
-        g_signal_connect(open, "clicked", G_CALLBACK(+[](GtkButton *bt, gpointer) {
-            char *u = g_filename_to_uri(static_cast<const char *>(g_object_get_data(G_OBJECT(bt), "path")), nullptr, nullptr);
-            if (u) { g_app_info_launch_default_for_uri(u, nullptr, nullptr); g_free(u); }
-        }), nullptr);
-        g_signal_connect(folder, "clicked", G_CALLBACK(+[](GtkButton *bt, gpointer) {
-            char *dir = g_path_get_dirname(static_cast<const char *>(g_object_get_data(G_OBJECT(bt), "path")));
-            char *u = g_filename_to_uri(dir, nullptr, nullptr);
-            if (u) { g_app_info_launch_default_for_uri(u, nullptr, nullptr); g_free(u); }
-            g_free(dir);
-        }), nullptr);
-        gtk_box_append(GTK_BOX(row), col); gtk_box_append(GTK_BOX(row), open); gtk_box_append(GTK_BOX(row), folder);
+}
+static void open_path(const std::string &path) {
+    char *u = g_filename_to_uri(path.c_str(), nullptr, nullptr);
+    if (u) g_app_info_launch_default_for_uri(u, nullptr, nullptr);
+    g_free(u);
+}
+static void downloads_populate(Browser *b) {
+    GtkWidget *list = b->downloads_list;
+    while (GtkWidget *c = gtk_widget_get_first_child(list)) gtk_box_remove(GTK_BOX(list), c);
+    auto label = [](const std::string &text, bool dim) {
+        GtkWidget *l = gtk_label_new(text.c_str());
+        gtk_label_set_xalign(GTK_LABEL(l), 0); gtk_label_set_ellipsize(GTK_LABEL(l), PANGO_ELLIPSIZE_MIDDLE);
+        if (dim) gtk_widget_add_css_class(l, "dim-label");
+        return l;
+    };
+    auto name_of = [](const std::string &path) { char *base = g_path_get_basename(path.c_str()); std::string n = base; g_free(base); return n; };
+    for (auto &[download, path] : b->downloads) {
+        GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8), *col = gtk_box_new(GTK_ORIENTATION_VERTICAL, 3);
+        GtkWidget *bar = gtk_progress_bar_new(), *text = label("", true), *cancel = gtk_button_new_with_label("Cancel");
+        gtk_widget_set_hexpand(col, TRUE); gtk_widget_set_valign(cancel, GTK_ALIGN_CENTER);
+        for (GtkWidget *w : {label(name_of(path), false), bar, text}) gtk_box_append(GTK_BOX(col), w);
+        gtk_box_append(GTK_BOX(row), col); gtk_box_append(GTK_BOX(row), cancel);
+        g_object_set_data(G_OBJECT(row), "download", download);
+        g_object_set_data(G_OBJECT(row), "bar", bar); g_object_set_data(G_OBJECT(row), "text", text);
+        // the button keeps the download alive, so a click can never reach a freed one
+        g_signal_connect_data(cancel, "clicked", G_CALLBACK(+[](GtkButton *, gpointer d) { webkit_download_cancel(WEBKIT_DOWNLOAD(d)); }),
+                              g_object_ref(download), +[](gpointer d, GClosure *) { g_object_unref(d); }, GConnectFlags(0));
         gtk_box_append(GTK_BOX(list), row);
     }
+    auto rows = b->store.recent_downloads(100);
+    if (rows.empty() && b->downloads.empty()) gtk_box_append(GTK_BOX(list), label("No downloads yet.", true));
+    for (auto &r : rows) {
+        const bool exists = r.state == "complete" && g_file_test(r.path.c_str(), G_FILE_TEST_EXISTS);
+        GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8), *col = gtk_box_new(GTK_ORIENTATION_VERTICAL, 1);
+        gtk_widget_set_hexpand(col, TRUE);
+        gtk_box_append(GTK_BOX(col), label(r.name, false));
+        gtk_box_append(GTK_BOX(col), label(r.state == "failed" ? "Failed" : r.state == "cancelled" ? "Cancelled" : exists ? r.path : "Moved or deleted", true));
+        gtk_box_append(GTK_BOX(row), col);
+        GtkWidget *open = gtk_button_new_with_label("Open"), *folder = gtk_button_new_with_label("Show folder");
+        for (GtkWidget *w : {open, folder}) {
+            gtk_widget_set_valign(w, GTK_ALIGN_CENTER);
+            gtk_widget_set_sensitive(w, exists);
+            g_object_set_data_full(G_OBJECT(w), "path", g_strdup(r.path.c_str()), g_free);
+            gtk_box_append(GTK_BOX(row), w);
+        }
+        g_signal_connect(open, "clicked", G_CALLBACK(+[](GtkButton *bt, gpointer) { open_path(static_cast<const char *>(g_object_get_data(G_OBJECT(bt), "path"))); }), nullptr);
+        g_signal_connect(folder, "clicked", G_CALLBACK(+[](GtkButton *bt, gpointer) {
+            char *dir = g_path_get_dirname(static_cast<const char *>(g_object_get_data(G_OBJECT(bt), "path")));
+            open_path(dir);
+            g_free(dir);
+        }), nullptr);
+        gtk_box_append(GTK_BOX(list), row);
+    }
+    downloads_tick(b);
+}
+static void downloads_changed(Browser *b) {
+    if (b->shutting_down) return;
+    if (b->downloads_btn) {
+        gtk_widget_set_visible(b->downloads_btn, TRUE);
+        const size_t n = b->downloads.size();
+        gtk_widget_set_tooltip_text(b->downloads_btn, n ? (std::to_string(n) + (n == 1 ? " download" : " downloads") + " running (Ctrl+J)").c_str() : "Downloads (Ctrl+J)");
+        if (n) gtk_widget_add_css_class(b->downloads_btn, "busy"); else gtk_widget_remove_css_class(b->downloads_btn, "busy");
+    }
+    if (b->downloads_win) downloads_populate(b);
+}
+static void show_downloads(Browser *b) {
+    if (b->downloads_win) { gtk_window_present(GTK_WINDOW(b->downloads_win)); return; }
+    GtkWidget *win = b->downloads_win = gtk_window_new(); gtk_window_set_application(GTK_WINDOW(win), b->app);
+    gtk_window_set_transient_for(GTK_WINDOW(win), GTK_WINDOW(b->window));
+    gtk_window_set_title(GTK_WINDOW(win), "Downloads"); gtk_window_set_default_size(GTK_WINDOW(win), 620, 460);
+    close_on_escape(win);
+    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_widget_set_margin_start(root, 14); gtk_widget_set_margin_end(root, 14); gtk_widget_set_margin_top(root, 14); gtk_widget_set_margin_bottom(root, 14);
+    b->downloads_list = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    GtkWidget *scroll = gtk_scrolled_window_new(); gtk_widget_set_vexpand(scroll, TRUE); gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), b->downloads_list);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
     GtkWidget *clear = gtk_button_new_with_label("Clear list"); gtk_widget_set_halign(clear, GTK_ALIGN_START);
-    g_object_set_data(G_OBJECT(clear), "win", win);
-    g_signal_connect(clear, "clicked", G_CALLBACK(+[](GtkButton *bt, gpointer d) { static_cast<Browser *>(d)->store.clear_downloads(); gtk_window_destroy(GTK_WINDOW(g_object_get_data(G_OBJECT(bt), "win"))); }), b);
+    gtk_widget_set_tooltip_text(clear, "Forgets finished downloads. The files stay where they are.");
+    g_signal_connect(clear, "clicked", G_CALLBACK(+[](GtkButton *, gpointer d) { auto *br = static_cast<Browser *>(d); br->store.clear_downloads(); downloads_populate(br); }), b);
+    g_signal_connect(win, "destroy", G_CALLBACK(+[](GtkWidget *, gpointer d) {
+        auto *br = static_cast<Browser *>(d);
+        br->downloads_win = br->downloads_list = nullptr;
+        if (br->downloads_timer) { g_source_remove(br->downloads_timer); br->downloads_timer = 0; }
+    }), b);
     gtk_box_append(GTK_BOX(root), scroll); gtk_box_append(GTK_BOX(root), clear);
-    gtk_window_set_child(GTK_WINDOW(win), root); gtk_window_present(GTK_WINDOW(win));
+    gtk_window_set_child(GTK_WINDOW(win), root);
+    downloads_populate(b);
+    b->downloads_timer = g_timeout_add(500, +[](gpointer d) -> gboolean { downloads_tick(static_cast<Browser *>(d)); return G_SOURCE_CONTINUE; }, b);
+    gtk_window_present(GTK_WINDOW(win));
 }
 
 // ======================================================================= history window, print, view source, fullscreen
 struct HistCtx { Browser *browser; GtkWidget *list, *search; };
+static std::string day_name(long long when) {
+    GDateTime *t = g_date_time_new_from_unix_local(when), *now = g_date_time_new_now_local(), *yesterday = g_date_time_add_days(now, -1);
+    auto same = [&](GDateTime *o) { return g_date_time_get_year(t) == g_date_time_get_year(o) && g_date_time_get_day_of_year(t) == g_date_time_get_day_of_year(o); };
+    char *text = same(now) ? g_strdup("Today") : same(yesterday) ? g_strdup("Yesterday") : g_date_time_format(t, "%A, %-d %B %Y");
+    std::string out = text ? text : "";
+    g_free(text); g_date_time_unref(t); g_date_time_unref(now); g_date_time_unref(yesterday);
+    return out;
+}
 static void history_populate(HistCtx *c) {
     while (GtkWidget *ch = gtk_widget_get_first_child(c->list)) gtk_list_box_remove(GTK_LIST_BOX(c->list), ch);
     const char *q = gtk_editable_get_text(GTK_EDITABLE(c->search));
-    auto rows = c->browser->store.history(q ? q : "", 300);
-    for (auto &r : rows) {
-        GtkWidget *col = gtk_box_new(GTK_ORIENTATION_VERTICAL, 1);
-        gtk_widget_set_margin_start(col, 8); gtk_widget_set_margin_end(col, 8); gtk_widget_set_margin_top(col, 4); gtk_widget_set_margin_bottom(col, 4);
-        GtkWidget *t = gtk_label_new((r.title.empty() ? r.uri : r.title).c_str()); gtk_widget_set_halign(t, GTK_ALIGN_START); gtk_label_set_ellipsize(GTK_LABEL(t), PANGO_ELLIPSIZE_END); gtk_label_set_xalign(GTK_LABEL(t), 0);
-        GtkWidget *u = gtk_label_new(r.uri.c_str()); gtk_widget_set_halign(u, GTK_ALIGN_START); gtk_widget_add_css_class(u, "dim-label"); gtk_label_set_ellipsize(GTK_LABEL(u), PANGO_ELLIPSIZE_END); gtk_label_set_xalign(GTK_LABEL(u), 0);
-        gtk_box_append(GTK_BOX(col), t); gtk_box_append(GTK_BOX(col), u);
-        GtkWidget *row = gtk_list_box_row_new(); gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), col);
+    for (auto &r : c->browser->store.history(q ? q : "", 300)) {
+        GtkWidget *line = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10), *col = gtk_box_new(GTK_ORIENTATION_VERTICAL, 1);
+        gtk_widget_set_margin_start(line, 8); gtk_widget_set_margin_end(line, 4); gtk_widget_set_margin_top(line, 4); gtk_widget_set_margin_bottom(line, 4);
+        gtk_widget_set_hexpand(col, TRUE);
+        GDateTime *t = g_date_time_new_from_unix_local(r.visited);
+        char *clock = g_date_time_format(t, "%H:%M");
+        GtkWidget *when = gtk_label_new(clock); gtk_widget_add_css_class(when, "dim-label");
+        g_free(clock); g_date_time_unref(t);
+        for (const std::string &text : {r.title.empty() ? r.uri : r.title, r.uri}) {
+            GtkWidget *l = gtk_label_new(text.c_str()); gtk_label_set_ellipsize(GTK_LABEL(l), PANGO_ELLIPSIZE_END); gtk_label_set_xalign(GTK_LABEL(l), 0);
+            if (gtk_widget_get_first_child(col)) gtk_widget_add_css_class(l, "dim-label");
+            gtk_box_append(GTK_BOX(col), l);
+        }
+        GtkWidget *row = gtk_list_box_row_new(), *del = gtk_button_new_from_icon_name("user-trash-symbolic");
+        gtk_widget_add_css_class(del, "flat"); gtk_widget_set_valign(del, GTK_ALIGN_CENTER);
+        gtk_widget_set_tooltip_text(del, "Remove this visit from the history");
+        for (GtkWidget *w : {when, col, del}) gtk_box_append(GTK_BOX(line), w);
+        gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), line);
         g_object_set_data_full(G_OBJECT(row), "uri", g_strdup(r.uri.c_str()), g_free);
+        g_object_set_data_full(G_OBJECT(row), "day", g_strdup(day_name(r.visited).c_str()), g_free);
+        g_object_set_data_full(G_OBJECT(row), "id", g_strdup(std::to_string(r.id).c_str()), g_free);
+        g_signal_connect(del, "clicked", G_CALLBACK(+[](GtkButton *bt, gpointer d) {
+            auto *ctx = static_cast<HistCtx *>(d);
+            GtkWidget *rw = gtk_widget_get_ancestor(GTK_WIDGET(bt), GTK_TYPE_LIST_BOX_ROW);
+            ctx->browser->store.delete_history(std::atoll(static_cast<const char *>(g_object_get_data(G_OBJECT(rw), "id"))));
+            gtk_list_box_remove(GTK_LIST_BOX(ctx->list), rw);  // only this row, so the list does not jump to the top
+            refresh_home_tabs(ctx->browser);
+        }), c);
         gtk_list_box_append(GTK_LIST_BOX(c->list), row);
     }
 }
 static void show_history(Browser *b) {
+    if (b->history) { gtk_window_present(GTK_WINDOW(gtk_widget_get_root(b->history->list))); return; }
     GtkWidget *win = gtk_window_new(); gtk_window_set_application(GTK_WINDOW(win), b->app);
     gtk_window_set_transient_for(GTK_WINDOW(win), GTK_WINDOW(b->window));
-    gtk_window_set_title(GTK_WINDOW(win), "History"); gtk_window_set_default_size(GTK_WINDOW(win), 640, 560);
+    gtk_window_set_title(GTK_WINDOW(win), "History"); gtk_window_set_default_size(GTK_WINDOW(win), 700, 560);
+    close_on_escape(win);
     GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
     gtk_widget_set_margin_start(root, 12); gtk_widget_set_margin_end(root, 12); gtk_widget_set_margin_top(root, 12); gtk_widget_set_margin_bottom(root, 12);
     GtkWidget *top = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     GtkWidget *search = gtk_search_entry_new(); gtk_widget_set_hexpand(search, TRUE);
-    GtkWidget *clear = gtk_button_new_with_label("Clear history");
+    gtk_search_entry_set_placeholder_text(GTK_SEARCH_ENTRY(search), "Search history");
+    GtkWidget *clear = gtk_button_new_with_label("Clear history…");
     gtk_box_append(GTK_BOX(top), search); gtk_box_append(GTK_BOX(top), clear);
     GtkWidget *list = gtk_list_box_new();
+    gtk_list_box_set_placeholder(GTK_LIST_BOX(list), gtk_label_new("No pages found."));
+    gtk_list_box_set_header_func(GTK_LIST_BOX(list), +[](GtkListBoxRow *row, GtkListBoxRow *before, gpointer) {
+        auto day = [](GtkListBoxRow *r) { return r ? static_cast<const char *>(g_object_get_data(G_OBJECT(r), "day")) : nullptr; };
+        if (g_strcmp0(day(row), day(before)) == 0) { gtk_list_box_row_set_header(row, nullptr); return; }
+        GtkWidget *h = gtk_label_new(day(row)); gtk_widget_add_css_class(h, "heading"); gtk_label_set_xalign(GTK_LABEL(h), 0);
+        gtk_widget_set_margin_start(h, 8); gtk_widget_set_margin_top(h, 10); gtk_widget_set_margin_bottom(h, 4);
+        gtk_list_box_row_set_header(row, h);
+    }, nullptr, nullptr);
     GtkWidget *scroll = gtk_scrolled_window_new(); gtk_widget_set_vexpand(scroll, TRUE); gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), list);
     gtk_box_append(GTK_BOX(root), top); gtk_box_append(GTK_BOX(root), scroll);
-    auto *ctx = new HistCtx{b, list, search};
-    g_object_set_data_full(G_OBJECT(win), "ctx", ctx, +[](gpointer p) { delete static_cast<HistCtx *>(p); });
+    auto *ctx = b->history = new HistCtx{b, list, search};
+    g_object_set_data_full(G_OBJECT(win), "ctx", ctx, +[](gpointer p) { auto *c = static_cast<HistCtx *>(p); c->browser->history = nullptr; delete c; });
     g_signal_connect(search, "search-changed", G_CALLBACK(+[](GtkSearchEntry *, gpointer d) { history_populate(static_cast<HistCtx *>(d)); }), ctx);
-    g_signal_connect(clear, "clicked", G_CALLBACK(+[](GtkButton *, gpointer d) { auto *c = static_cast<HistCtx *>(d); c->browser->store.clear_history(); history_populate(c); refresh_home_tabs(c->browser); }), ctx);
+    g_signal_connect_swapped(search, "stop-search", G_CALLBACK(gtk_window_close), win);
+    g_signal_connect(clear, "clicked", G_CALLBACK(+[](GtkButton *, gpointer d) {
+        ask_user(static_cast<Browser *>(d), "Clear history?", "This removes every visited page from the history. It cannot be undone. Bookmarks and logins are kept.", [d](bool yes) {
+            auto *br = static_cast<Browser *>(d);
+            if (!yes) return;
+            br->store.clear_history();
+            if (br->history) history_populate(br->history);
+            refresh_home_tabs(br);
+        }, "Clear history", "Cancel");
+    }), b);
     g_signal_connect(list, "row-activated", G_CALLBACK(+[](GtkListBox *, GtkListBoxRow *row, gpointer d) {
         auto *c = static_cast<HistCtx *>(d);
         const char *u = static_cast<const char *>(g_object_get_data(G_OBJECT(row), "uri"));
@@ -2555,8 +2914,8 @@ static void toggle_fullscreen(Browser *b) {
 
 struct MenuEntry { const char *label; void (*run)(Browser *); };
 static const MenuEntry kMenu[] = {
-    {"New tab  (Ctrl+T)", [](Browser *b) { create_tab(b, false, "", false); }},
-    {"New private tab  (Ctrl+Shift+N)", [](Browser *b) { create_tab(b, true, "", false); set_status(b, "Private tab: history and site data are not saved."); }},
+    {"New tab  (Ctrl+T)", [](Browser *b) { open_new_tab(b, false); }},
+    {"New private tab  (Ctrl+Shift+N)", [](Browser *b) { open_new_tab(b, true); }},
     {"Reopen closed tab  (Ctrl+Shift+T)", reopen_closed_tab},
     {nullptr, nullptr},
     {"Bookmarks  (Ctrl+Shift+O)", show_bookmark_manager},
@@ -2637,12 +2996,15 @@ static void activate(GtkApplication *app, gpointer data) {
         rebuild_bookmark_bar(b);
     }
 
-    GtkWidget *back = icon_button("go-previous-symbolic", "Back", G_CALLBACK(on_back), b);
-    GtkWidget *forward = icon_button("go-next-symbolic", "Forward", G_CALLBACK(on_forward), b);
+    GtkWidget *back = icon_button("go-previous-symbolic", "Back (Alt+Left)", G_CALLBACK(on_back), b);
+    GtkWidget *forward = icon_button("go-next-symbolic", "Forward (Alt+Right)", G_CALLBACK(on_forward), b);
     GtkWidget *reload = icon_button("view-refresh-symbolic", "Reload", G_CALLBACK(on_reload), b);
-    GtkWidget *home = icon_button("go-home-symbolic", "Home", G_CALLBACK(on_home), b);
+    GtkWidget *home = icon_button("go-home-symbolic", "New-tab page (Alt+Home)", G_CALLBACK(on_home), b);
     GtkWidget *bookmark = icon_button("starred-symbolic", "Bookmark this page (Ctrl+D)", G_CALLBACK(on_bookmark), b);
     b->bookmark_btn = bookmark;
+    b->reload_btn = reload;
+    b->downloads_btn = icon_button("folder-download-symbolic", "Downloads (Ctrl+J)", G_CALLBACK(+[](GtkButton *, gpointer d) { show_downloads(static_cast<Browser *>(d)); }), b);
+    gtk_widget_set_visible(b->downloads_btn, FALSE);
     GtkWidget *newtab = icon_button("tab-new-symbolic", "New tab (Ctrl+T)", G_CALLBACK(on_new_tab), b);
     g_object_set_data(G_OBJECT(b->toolbar), "back", back);
     g_object_set_data(G_OBJECT(b->toolbar), "forward", forward);
@@ -2657,6 +3019,7 @@ static void activate(GtkApplication *app, gpointer data) {
     gtk_box_append(GTK_BOX(b->toolbar), b->address);
     gtk_box_append(GTK_BOX(b->toolbar), bookmark);
     gtk_box_append(GTK_BOX(b->toolbar), newtab);
+    gtk_box_append(GTK_BOX(b->toolbar), b->downloads_btn);
     b->ext_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
     gtk_box_append(GTK_BOX(b->toolbar), b->ext_box);
     if (b->ext) {
@@ -2673,7 +3036,7 @@ static void activate(GtkApplication *app, gpointer data) {
     GtkWidget *menu_button = gtk_menu_button_new();
     gtk_menu_button_set_icon_name(GTK_MENU_BUTTON(menu_button), "open-menu-symbolic");
     gtk_widget_set_tooltip_text(menu_button, "ReedBrowser menu");
-    GtkWidget *popover = gtk_popover_new(); GtkWidget *menu_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 3);
+    GtkWidget *popover = gtk_popover_new(); gtk_popover_set_has_arrow(GTK_POPOVER(popover), FALSE); GtkWidget *menu_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 3);
     gtk_widget_set_margin_start(menu_box, 8); gtk_widget_set_margin_end(menu_box, 8); gtk_widget_set_margin_top(menu_box, 8); gtk_widget_set_margin_bottom(menu_box, 8);
     // (The old fixed-size loop stopped one short, so "Turn ad blocking on/off for this site" never appeared.)
     for (int i = 0; i < static_cast<int>(G_N_ELEMENTS(kMenu)); i++) {
@@ -2690,8 +3053,9 @@ static void activate(GtkApplication *app, gpointer data) {
 
     b->progress = gtk_progress_bar_new();
     gtk_widget_set_visible(b->progress, FALSE);
-    gtk_widget_set_size_request(b->progress, -1, 2);
-    gtk_box_append(GTK_BOX(root), b->progress);
+    gtk_widget_set_valign(b->progress, GTK_ALIGN_START);
+    gtk_widget_set_can_target(b->progress, FALSE);
+    gtk_widget_add_css_class(b->progress, "load-progress");
 
     {   // site permission prompt (camera, location, notifications, ...)
         b->perm_bar = gtk_revealer_new();
@@ -2714,10 +3078,12 @@ static void activate(GtkApplication *app, gpointer data) {
     b->notebook = gtk_notebook_new();
     gtk_widget_add_css_class(b->notebook, "notebook");
     gtk_notebook_set_scrollable(GTK_NOTEBOOK(b->notebook), TRUE);
-    gtk_notebook_popup_enable(GTK_NOTEBOOK(b->notebook));
     gtk_widget_set_hexpand(b->notebook, TRUE);
     gtk_widget_set_vexpand(b->notebook, TRUE);
-    gtk_box_append(GTK_BOX(root), b->notebook);
+    GtkWidget *overlay = gtk_overlay_new();  // progress line and messages lie over the page, so it never jumps
+    gtk_overlay_set_child(GTK_OVERLAY(overlay), b->notebook);
+    gtk_overlay_add_overlay(GTK_OVERLAY(overlay), b->progress);
+    gtk_box_append(GTK_BOX(root), overlay);
     // _after: GtkNotebook changes its current page in the signal's default handler. Connected the normal way we
     // ran first, still saw the *old* tab, and neither showed the new tab's address nor loaded a restored tab.
     g_signal_connect_after(b->notebook, "switch-page", G_CALLBACK(on_switch_page), b);
@@ -2747,13 +3113,25 @@ static void activate(GtkApplication *app, gpointer data) {
     g_signal_connect(find_next, "clicked", G_CALLBACK(on_find_next), b);
     g_signal_connect(find_close, "clicked", G_CALLBACK(on_find_close), b);
 
-    b->status = gtk_label_new("Ready");
-    gtk_label_set_xalign(GTK_LABEL(b->status), 0.0f);
-    gtk_widget_set_margin_start(b->status, 10); gtk_widget_set_margin_end(b->status, 10);
-    gtk_widget_set_margin_top(b->status, 4); gtk_widget_set_margin_bottom(b->status, 4);
-    gtk_widget_add_css_class(b->status, "dim-label"); gtk_widget_add_css_class(b->status, "status");
-    gtk_box_append(GTK_BOX(root), b->status);
+    b->status = GTK_WIDGET(g_object_new(GTK_TYPE_LABEL, "accessible-role", GTK_ACCESSIBLE_ROLE_STATUS, nullptr));
+    gtk_label_set_ellipsize(GTK_LABEL(b->status), PANGO_ELLIPSIZE_MIDDLE);
+    gtk_label_set_max_width_chars(GTK_LABEL(b->status), 110);
+    gtk_widget_set_halign(b->status, GTK_ALIGN_START); gtk_widget_set_valign(b->status, GTK_ALIGN_END);
+    gtk_widget_set_can_target(b->status, FALSE);  // clicks go to the page under it
+    gtk_widget_set_visible(b->status, FALSE);
+    gtk_widget_add_css_class(b->status, "status");
+    gtk_overlay_add_overlay(GTK_OVERLAY(overlay), b->status);
 
+    // Most shortcuts are handled after the focused widget, so a web app can use Ctrl+F or Ctrl+P itself. These few
+    // are taken first: a page must not be able to block them, and GtkNotebook uses Alt+arrows/Home to move tabs.
+    GtkEventController *first = gtk_event_controller_key_new();
+    gtk_event_controller_set_propagation_phase(first, GTK_PHASE_CAPTURE);
+    g_signal_connect(first, "key-pressed", G_CALLBACK(+[](GtkEventControllerKey *c, guint keyval, guint code, GdkModifierType state, gpointer d) -> gboolean {
+        const bool alt_only = (state & (GDK_ALT_MASK | GDK_CONTROL_MASK | GDK_SHIFT_MASK)) == GDK_ALT_MASK;
+        const bool nav = alt_only && (keyval == GDK_KEY_Left || keyval == GDK_KEY_Right || keyval == GDK_KEY_Home);
+        return nav || is_reserved_key(keyval, state) ? on_key_pressed(c, keyval, code, state, d) : FALSE;
+    }), b);
+    gtk_widget_add_controller(b->window, first);
     GtkEventController *keys = gtk_event_controller_key_new();
     g_signal_connect(keys, "key-pressed", G_CALLBACK(on_key_pressed), b);
     gtk_widget_add_controller(b->window, keys);
@@ -2788,7 +3166,7 @@ static void activate(GtkApplication *app, gpointer data) {
     // First run: offer to import bookmarks from other browsers (once, and only if the user has none yet).
     if (b->store.meta("import_offered").empty()) {
         b->store.set_meta("import_offered", "1");
-        if (b->store.count_bookmarks() == 0)
+        if (b->store.count_bookmarks() == 0 && !importer::detect_sources().empty())
             g_idle_add(+[](gpointer d) -> gboolean { show_import_wizard(static_cast<Browser *>(d)); return G_SOURCE_REMOVE; }, b);
     }
 
@@ -2811,10 +3189,20 @@ static void activate(GtkApplication *app, gpointer data) {
         }
     }
     gtk_window_present(GTK_WINDOW(b->window));
+    focus_content(b, false);
 }
 
 static gboolean on_close_request(GtkWindow *, gpointer data) {
     Browser *b = static_cast<Browser *>(data);
+    if (!b->downloads.empty() && !b->quit_confirmed) {
+        const size_t n = b->downloads.size();
+        ask_user(b, "Downloads are still running", (n == 1 ? "One download is" : std::to_string(n) + " downloads are") + std::string(" not finished. Closing ReedBrowser stops ") + (n == 1 ? "it." : "them."), [b](bool yes) {
+            if (!yes) return;
+            b->quit_confirmed = true;
+            gtk_window_close(GTK_WINDOW(b->window));
+        }, "Stop and quit", "Keep downloading");
+        return TRUE;
+    }
     save_session(b);
     b->shutting_down = true;  // closing the window empties the tab strip; that must not be saved as the session
     return FALSE;
@@ -2844,14 +3232,31 @@ static const char *kBaseCss = R"CSS(
 .bookmarked{color:#e5b800;}
 .toolbar{padding:4px 0;}
 .address-entry{border-radius:999px;min-height:36px;padding-left:16px;padding-right:16px;}
-.notebook tab{padding:6px 10px;border-radius:9px;margin:2px 4px;min-height:30px;}
+.notebook tab{padding:3px 8px;border-radius:9px;margin:2px 5px;min-height:28px;}
+notebook > header tab{border:none;box-shadow:none;background-image:none;outline-offset:-2px;}
+notebook > header tab:hover{background-color:alpha(currentColor,.06);}
+notebook > header tab:checked{background-color:alpha(currentColor,.12);box-shadow:none;}
+.notebook tab button{min-width:22px;min-height:22px;padding:1px;}
+.load-progress > trough,.load-progress > trough > progress{margin:0;min-width:0;min-height:3px;border:none;border-radius:0;}
+.load-progress > trough{background:transparent;}
+.status{background-color:@theme_bg_color;color:@theme_fg_color;border:1px solid alpha(currentColor,.18);border-left:none;border-bottom:none;border-radius:0 8px 0 0;padding:3px 10px;font-size:0.9em;}
+.toolbar button.busy{color:#3584e4;}
+.toolbar.private-ui{box-shadow:inset 0 3px #8a5cd6;}
 .notebook tab label{font-size:0.92em;}
 .toolbar.compact-ui{padding-top:0;padding-bottom:0;}
 .toolbar.spacious-ui{padding-top:8px;padding-bottom:8px;}
 .toolbar button{border-radius:9px;min-width:34px;min-height:34px;padding:0 8px;}
 popover > contents{border-radius:14px;padding:6px;}
-popover button.flat{border-radius:8px;padding:7px 12px;}
+popover button.flat{border-radius:8px;padding:2px 12px;min-height:22px;}  /* the whole menu must fit on a 768 pixel screen */
 .ext-badge{border-radius:8px;}
+)CSS";
+
+// Without a compositor (plain Window Maker, for example) windows cannot be transparent: the shadow and the rounded
+// corners of menus and tooltips turn into black blocks, and they fade in from black.
+static const char *kNoCompositorCss = R"CSS(
+popover > contents, popover.menu > contents, tooltip, tooltip.background, tooltip > box { border-radius:0; box-shadow:none; margin:0; }
+popover, tooltip { transition:none; animation:none; border-radius:0; }
+popover > contents { border:1px solid alpha(currentColor,.3); }
 )CSS";
 
 static const char *kDarkCss = R"CSS(
@@ -2897,8 +3302,8 @@ scrollbar slider { background:alpha(white,.22); border-radius:6px; min-width:6px
 scrollbar slider:hover { background:alpha(white,.4); }
 .dim-label, label.dim-label { color:@reed_muted; opacity:1; }
 tooltip, tooltip.background { background:@reed_raised; color:@reed_text; border:1px solid @reed_border; border-radius:8px; }
-.status, label.status { color:@reed_muted; padding:2px 10px; }
-progressbar > trough { background:@reed_raised; min-height:3px; }
+.status, label.status { background:@reed_raised; color:@reed_text; border-color:@reed_border; }
+progressbar:not(.load-progress) > trough { background:@reed_raised; min-height:3px; }
 )CSS";
 
 static GtkCssProvider *g_base_provider = nullptr, *g_dark_provider = nullptr;
@@ -2923,10 +3328,20 @@ static void apply_css(bool dark) {
     }
     gtk_style_context_remove_provider_for_display(d, GTK_STYLE_PROVIDER(g_dark_provider));
     if (dark) gtk_style_context_add_provider_for_display(d, GTK_STYLE_PROVIDER(g_dark_provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    static GtkCssProvider *flat = nullptr;
+    if (flat) return;
+    flat = gtk_css_provider_new();
+    load_provider(flat, kNoCompositorCss);
+    auto sync = +[](GdkDisplay *display, GParamSpec *, gpointer) {  // compositors can start and stop at any time
+        gtk_style_context_remove_provider_for_display(display, GTK_STYLE_PROVIDER(flat));
+        if (!gdk_display_is_composited(display)) gtk_style_context_add_provider_for_display(display, GTK_STYLE_PROVIDER(flat), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION + 2);
+    };
+    g_signal_connect(d, "notify::composited", G_CALLBACK(sync), nullptr);
+    sync(d, nullptr, nullptr);
 }
 
 // A small yes/no dialog that never blocks the main loop; `done` runs exactly once.
-static void ask_user(Browser *b, const std::string &title, const std::string &body, std::function<void(bool)> done) {
+static void ask_user(Browser *b, const std::string &title, const std::string &body, std::function<void(bool)> done, const char *yes_label, const char *no_label) {
     if (!b->window) { done(false); return; }
     GtkWidget *win = gtk_window_new();
     gtk_window_set_application(GTK_WINDOW(win), b->app);
@@ -2938,10 +3353,11 @@ static void ask_user(Browser *b, const std::string &title, const std::string &bo
     gtk_widget_set_margin_start(box, 18); gtk_widget_set_margin_end(box, 18); gtk_widget_set_margin_top(box, 18); gtk_widget_set_margin_bottom(box, 18);
     GtkWidget *label = gtk_label_new(body.c_str()); gtk_label_set_wrap(GTK_LABEL(label), TRUE); gtk_label_set_xalign(GTK_LABEL(label), 0); gtk_widget_set_vexpand(label, TRUE);
     GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8); gtk_widget_set_halign(row, GTK_ALIGN_END);
-    GtkWidget *no = gtk_button_new_with_label("Deny"), *yes = gtk_button_new_with_label("Allow");
+    GtkWidget *no = gtk_button_new_with_label(no_label), *yes = gtk_button_new_with_label(yes_label);
     gtk_widget_add_css_class(yes, "suggested-action");
     gtk_box_append(GTK_BOX(row), no); gtk_box_append(GTK_BOX(row), yes);
     gtk_box_append(GTK_BOX(box), label); gtk_box_append(GTK_BOX(box), row);
+    close_on_escape(win);  // counts as "no"
     gtk_window_set_child(GTK_WINDOW(win), box);
     auto *cb = new std::function<void(bool)>(std::move(done));
     g_object_set_data_full(G_OBJECT(win), "cb", cb, +[](gpointer p) {

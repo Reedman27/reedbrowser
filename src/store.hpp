@@ -11,6 +11,7 @@
 struct Row {
     long long id = 0;
     std::string title, uri;
+    long long visited = 0;  // unix seconds; only filled in by history()
 };
 
 struct Bookmark {
@@ -86,11 +87,11 @@ public:
     }
     std::vector<Row> history(const std::string &filter, int limit = 500) {
         std::vector<Row> out;
-        sqlite3_stmt *st = prep("SELECT id,title,uri FROM history WHERE title LIKE ?1 ESCAPE '\\' OR uri LIKE ?1 ESCAPE '\\' ORDER BY visited DESC, id DESC LIMIT ?2");
+        sqlite3_stmt *st = prep("SELECT id,title,uri,visited FROM history WHERE title LIKE ?1 ESCAPE '\\' OR uri LIKE ?1 ESCAPE '\\' ORDER BY visited DESC, id DESC LIMIT ?2");
         if (!st) return out;
         bind(st, 1, like(filter));
         sqlite3_bind_int(st, 2, limit);
-        while (sqlite3_step(st) == SQLITE_ROW) out.push_back({sqlite3_column_int64(st, 0), text(st, 1), text(st, 2)});
+        while (sqlite3_step(st) == SQLITE_ROW) out.push_back({sqlite3_column_int64(st, 0), text(st, 1), text(st, 2), sqlite3_column_int64(st, 3)});
         sqlite3_finalize(st);
         return out;
     }

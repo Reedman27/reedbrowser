@@ -62,6 +62,12 @@ if(BUILD_TESTING)
   target_include_directories(test-store PRIVATE src)
   target_link_libraries(test-store PRIVATE PkgConfig::GTK4 SQLite::SQLite3)
   add_test(NAME store COMMAND test-store)
+  # Drives the real browser on a private X server. Off by default: it takes 30 seconds and depends on timing.
+  option(REED_UI_TESTS "Also run tools/test-browser.py (needs Xvfb, dbus-daemon and libXtst)" OFF)
+  if(REED_UI_TESTS)
+    add_test(NAME browser COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tools/test-browser.py $<TARGET_FILE:reedbrowser>)
+    set_tests_properties(browser PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  endif()
   add_test(NAME extension-api-js-syntax COMMAND sh -c "command -v node >/dev/null || exit 77; { echo '(function(__cfg){'; cat '${CMAKE_CURRENT_SOURCE_DIR}/src/ext/api.js'; echo '})({})'; } > '${CMAKE_CURRENT_BINARY_DIR}/api-check.js' && node --check '${CMAKE_CURRENT_BINARY_DIR}/api-check.js'")
   set_tests_properties(extension-api-js-syntax PROPERTIES SKIP_RETURN_CODE 77)  # no node: skipped, not passed
   add_executable(test-importer tools/test-importer.cpp)  # makes its own sample files; or pass a folder with real ones
