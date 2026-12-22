@@ -228,7 +228,7 @@ no Chromium, no Gecko.
 ## Development & AI Assistance
 
 ReedBrowser was developed with substantial assistance from Anthropic's Claude
-AI models, Claude Opus and Claude Sonnet 5.5.
+AI models, Claude Opus (including Opus 5.6) and Claude Sonnet 5.5.
 
 These models assisted with software architecture, implementation, debugging,
 code reviews, testing, documentation, and ongoing development.
