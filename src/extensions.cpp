@@ -650,7 +650,10 @@ static bool extract_archive(const std::string &file, const std::string &dest, st
     if (archive_read_open_filename(a, file.c_str(), 65536) != ARCHIVE_OK) { *err = archive_error_string(a); archive_read_free(a); return false; }
     struct archive_entry *entry;
     bool ok = true;
-    while (archive_read_next_header(a, &entry) == ARCHIVE_OK) {
+    int rc;
+    la_int64_t total = 0;
+    constexpr la_int64_t kMaxUnpacked = 512LL * 1024 * 1024;  // no add-on is near this; a "zip bomb" would fill the disk
+    while (ok && (rc = archive_read_next_header(a, &entry)) == ARCHIVE_OK) {
         std::string rel = archive_entry_pathname(entry) ? archive_entry_pathname(entry) : "";
         fs::path p = fs::path(rel).lexically_normal();
         bool bad = rel.empty() || p.is_absolute() || *p.begin() == "..";
@@ -663,8 +666,18 @@ static bool extract_archive(const std::string &file, const std::string &dest, st
         fs::create_directories(target.parent_path(), ec);
         std::ofstream out(target, std::ios::binary | std::ios::trunc);
         const void *buf; size_t size; la_int64_t off;
-        while (archive_read_data_block(a, &buf, &size, &off) == ARCHIVE_OK) out.write(static_cast<const char *>(buf), static_cast<std::streamsize>(size));
+        int dr;
+        while ((dr = archive_read_data_block(a, &buf, &size, &off)) == ARCHIVE_OK) {
+            total += static_cast<la_int64_t>(size);
+            if (total > kMaxUnpacked) { *err = "archive is too large when unpacked"; ok = false; break; }
+            out.write(static_cast<const char *>(buf), static_cast<std::streamsize>(size));
+        }
+        out.close();
+        // A truncated download or a full disk must not install half an extension.
+        if (ok && dr != ARCHIVE_EOF) { *err = "damaged archive: " + rel; ok = false; }
+        if (ok && !out) { *err = "could not write " + rel; ok = false; }
     }
+    if (ok && rc != ARCHIVE_EOF) { *err = archive_error_string(a) ? archive_error_string(a) : "damaged archive"; ok = false; }
     archive_read_free(a);
     return ok;
 }
@@ -753,9 +766,19 @@ bool ExtensionManager::install(const std::string &path, bool assume_yes, std::st
     std::string final_dir = d_->ext_dir + "/" + dirname;
     Ext *existing = d_->by_name(id);
     std::string event = existing ? "update" : "install";
-    fs::remove_all(final_dir, ec);
+    // Swap by renaming (same directory, so same file system). The old version is only deleted once the new one is
+    // in place, and comes back if that fails.
+    std::string old_dir = d_->ext_dir + "/.old-" + dirname;
+    fs::remove_all(old_dir, ec);
+    const bool had_old = fs::exists(final_dir, ec);
+    if (had_old) { fs::rename(final_dir, old_dir, ec); if (ec) { *message = "Could not install: " + ec.message(); return false; } }
     fs::rename(staging, final_dir, ec);
-    if (ec) { fs::copy(staging, final_dir, fs::copy_options::recursive, ec); if (ec) { *message = "Could not install: " + ec.message(); return false; } }
+    if (ec) {
+        *message = "Could not install: " + ec.message();
+        if (had_old) fs::rename(old_dir, final_dir, ec);
+        return false;
+    }
+    fs::remove_all(old_dir, ec);
 
     if (existing) { existing->dir = final_dir; existing->pending_event = event; std::string e2; d_->load_manifest(*existing, &e2); }
     else {

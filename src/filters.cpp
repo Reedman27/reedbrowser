@@ -68,11 +68,12 @@ bool FilterManager::enabled(const std::string &id) const {
     return false;
 }
 void FilterManager::set_enabled(const std::string &id, bool on) {
+    announce_ = true;
     d_->set("filters_" + id, on ? "1" : "0");
     refresh(false);
 }
 std::string FilterManager::user_filters() const { return d_->get("filters_user"); }
-void FilterManager::set_user_filters(const std::string &text) { d_->set("filters_user", text); refresh(false); }
+void FilterManager::set_user_filters(const std::string &text) { d_->set("filters_user", text); announce_ = true; refresh(false); }
 
 // Sites where the user turned blocking off. The browser detaches the lists from a tab while it shows
 // such a site, so toggling is instant (no recompile).
@@ -134,6 +135,7 @@ static void download_thread(GTask *task, gpointer, gpointer data, GCancellable *
 
 void FilterManager::refresh(bool force) {
     auto *d = d_;
+    announce_ |= force;
     auto *job = new DownloadJob; job->dir = d->lists_dir;
     for (auto &l : catalog()) {
         if (!enabled(l.id)) continue;
@@ -148,13 +150,18 @@ void FilterManager::refresh(bool force) {
         auto *job = static_cast<DownloadJob *>(g_task_get_task_data(G_TASK(res)));
         (void)ud;
         self->d_->downloading = false;
-        if (job->ok || job->failed) self->d_->status(job->failed ? "Some filter lists could not be downloaded; using cached copies." : "Filter lists updated.");
-        self->rebuild();  // from what is on disk; never loops back into downloading
+        if (self->announce_ && (job->ok || job->failed)) self->d_->status(job->failed ? "Some filter lists could not be downloaded; using cached copies." : "Filter lists updated.");
+        // From what is on disk; never loops back into downloading. Nothing new and already in use: nothing to do.
+        if (job->ok || self->d_->generation == 0) self->rebuild();
+        else self->announce_ = false;
     };
     if (job->items.empty() || d->downloading) { delete job; rebuild(); return; }
     {
         d->downloading = true;
-        d->status("Downloading filter lists…");
+        if (announce_) d->status("Downloading filter lists…");
+        // Stale lists still block nearly everything. Use them now instead of browsing unprotected (and holding
+        // the first page back) until the download has finished.
+        if (filters_.empty()) rebuild();
         GObject *anchor = G_OBJECT(g_object_new(G_TYPE_OBJECT, nullptr));
         g_object_set_data(anchor, "fm", this);
         GTask *t = g_task_new(anchor, nullptr, finish, nullptr);
@@ -167,11 +174,15 @@ void FilterManager::refresh(bool force) {
 }
 
 // Parse + convert on a worker thread, then compile (or load WebKit's cached copy) on the main loop.
-void FilterManager::rebuild() {
+//
+// WebKit's compiled copy can become unreadable: deleted, damaged, or written by another WebKit version. The
+// first chunk that does not load starts a rebuild with recompile=true. (Up to 0.7.0 the failure was saved as
+// "this list has 0 chunks", which switched blocking off without a word until a list changed.)
+void FilterManager::rebuild(bool recompile) {
     auto *d = d_;
     ++d->generation;
-    struct Build { FilterManager *self; unsigned gen; std::string hash; std::vector<std::string> chunks; int cached = 0; std::string summary; };
-    auto *bld = new Build{this, d->generation, "", {}, 0, ""};
+    struct Build { FilterManager *self; unsigned gen; std::string hash; std::vector<std::string> chunks; bool recompile = false; std::string summary; };
+    auto *bld = new Build{this, d->generation, "", {}, recompile, ""};
     std::vector<std::pair<std::string, std::string>> inputs;  // id, path
     for (auto &l : catalog()) if (enabled(l.id) && fs::exists(d->list_path(l.id))) inputs.push_back({l.id, d->list_path(l.id)});
     std::string user = user_filters();
@@ -182,19 +193,23 @@ void FilterManager::rebuild() {
         if (b->gen != d->generation) { return; }  // a newer rebuild superseded this one
         self->summary_ = b->summary;
         // Compile (or load from WebKit's on-disk cache) chunk by chunk, then swap in the result.
-        struct Step { FilterManager *self; unsigned gen; std::string hash; std::vector<std::string> chunks; size_t count; size_t i = 0; std::vector<WebKitUserContentFilter *> out; };
-        auto *st = new Step{self, b->gen, b->hash, std::move(b->chunks), 0, 0, {}};
-        std::string cnt = d->get("filters_count_" + st->hash);
-        bool cached = !cnt.empty();
-        st->count = cached ? static_cast<size_t>(atoi(cnt.c_str())) : st->chunks.size();
+        struct Step { FilterManager *self; unsigned gen; std::string hash; std::vector<std::string> chunks; size_t count; bool cached; size_t i = 0; std::vector<WebKitUserContentFilter *> out; };
+        auto *st = new Step{self, b->gen, b->hash, std::move(b->chunks), 0, false, 0, {}};
+        std::string cnt = b->recompile ? "" : d->get("filters_compiled_" + st->hash);
+        st->cached = !cnt.empty();
+        st->count = st->cached ? static_cast<size_t>(atoi(cnt.c_str())) : st->chunks.size();
         struct Fns {
             static void done(Step *s) {
                 FilterManager *self = s->self; Impl *d = self->d_;
                 if (s->gen != d->generation) { for (auto *f : s->out) webkit_user_content_filter_unref(f); delete s; return; }
                 std::vector<WebKitUserContentFilter *> old = std::move(self->filters_);
                 self->filters_ = std::move(s->out);
-                d->set("filters_count_" + s->hash, std::to_string(self->filters_.size()));
-                d->status("Blocking active: " + self->summary_);
+                if (!s->cached) {
+                    d->set("filters_compiled_" + s->hash, std::to_string(s->count));
+                    d->set("filters_summary_" + s->hash, self->summary_);
+                }
+                if (self->announce_) d->status("Blocking active: " + self->summary_);
+                self->announce_ = false;
                 if (self->on_changed) self->on_changed();  // tabs swap their old filters (still valid here) for the new ones
                 for (auto *f : old) webkit_user_content_filter_unref(f);
                 // drop compiled lists from earlier builds
@@ -231,6 +246,16 @@ void FilterManager::rebuild() {
                 GError *e = nullptr;
                 WebKitUserContentFilter *f = load ? webkit_user_content_filter_store_load_finish(WEBKIT_USER_CONTENT_FILTER_STORE(src), r, &e)
                                                   : webkit_user_content_filter_store_save_finish(WEBKIT_USER_CONTENT_FILTER_STORE(src), r, &e);
+                if (!f && load) {
+                    g_message("compiled filter lists are not usable (%s); compiling them again", e ? e->message : "?");
+                    g_clear_error(&e);
+                    FilterManager *self = s->self;
+                    bool current = s->gen == self->d_->generation;
+                    for (auto *x : s->out) webkit_user_content_filter_unref(x);
+                    delete s;
+                    if (current) self->rebuild(true);
+                    return;
+                }
                 if (f) s->out.push_back(f);
                 else g_warning("filter chunk %zu not usable: %s", s->i, e ? e->message : "?");
                 if (e) g_error_free(e);
@@ -262,16 +287,19 @@ void FilterManager::rebuild() {
         g_checksum_update(cs, reinterpret_cast<const guchar *>(w->user.data()), w->user.size());
         b->hash = g_checksum_get_string(cs);
         g_checksum_free(cs);
-        bool cached = !w->get("filters_count_" + b->hash).empty();
-        abp::Lists L;
-        if (!cached || true) {  // parsing is fast (<1s); needed for the summary even when WebKit has the compiled rules
-            for (auto &t : texts) abp::parse_list(t, L);
-            abp::parse_list(w->user, L);
+        if (!b->recompile && !w->get("filters_compiled_" + b->hash).empty()) {  // WebKit has the rules: nothing to parse
+            b->summary = w->get("filters_summary_" + b->hash);
+            g_task_return_boolean(task, TRUE);
+            return;
         }
+        abp::Lists L;
+        for (auto &t : texts) abp::parse_list(t, L);
+        abp::parse_list(w->user, L);
         char buf[200];
         snprintf(buf, sizeof buf, "%d network filters, %d exceptions, %d element-hiding rules", L.st.network, L.st.exceptions, L.st.cosmetic);
         b->summary = buf;
-        if (!cached) { dnr::Stats ds; b->chunks = abp::to_webkit_chunks(L, 30000, &ds); }
+        dnr::Stats ds;
+        b->chunks = abp::to_webkit_chunks(L, 30000, &ds);
         g_task_return_boolean(task, TRUE);
     });
     g_object_unref(t);

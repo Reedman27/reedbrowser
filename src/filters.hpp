@@ -39,7 +39,8 @@ public:
     std::function<void(const std::string &)> on_status;  // human-readable progress
 
 private:
-    void rebuild();
+    void rebuild(bool recompile = false);
+    bool announce_ = false;  // the user asked for this update, so say when it is done
     struct Impl;
     Impl *d_;
     std::vector<WebKitUserContentFilter *> filters_;
