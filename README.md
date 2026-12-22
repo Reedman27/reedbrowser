@@ -39,18 +39,18 @@ codebase with no Chromium and no Gecko.
 
 ### Browsing
 - **Native and light.** One WebKit view per tab inside a GTK 4 window. WebKit handles rendering, GPU compositing and process isolation.
-- **Vertical tabs** with favicons, a speaker button to mute noisy tabs (Ctrl+M), drag to reorder, and reopen closed tab.
+- **Vertical tabs** with favicons, a speaker button to mute noisy tabs (Ctrl+M), drag to reorder, a right-click menu, middle-click to close, and reopen closed tab.
 - **Real popups.** `target=_blank` and `window.open()` open as tabs with `window.opener` intact, so OAuth and payment sign-ins work; `window.close()` closes the tab.
 - **Smart address bar.** Suggestions from bookmarks and history as you type (↑/↓/Enter), a padlock for secure sites, and a choice of search engine: DuckDuckGo, Startpage, Brave, Google, Bing, Ecosia, Kagi or Mojeek.
 - **Link behaviour you expect.** Middle-click or Ctrl+click opens a background tab, Shift+click a foreground one, and hovering a link shows its address.
 - **Per-site zoom** that is remembered, find in page, print, view source, full screen (video full screen hides the browser chrome), and Web Inspector (F12).
-- **Session restore** (optional) with lazy loading of background tabs.
+- **Session restore** (optional) with lazy loading of background tabs. The session is saved while you browse, so a crash does not lose it.
 
 ### Privacy and security
 - **Native ad and tracker blocking** with EasyList, EasyPrivacy and the uBlock lists, compiled to WebKit content rules. Add your own filters, or switch blocking off per site.
 - **Site permission bar.** Camera, microphone, location, notifications and more ask with *Allow* / *Block* / *Remember*. Remembered answers are listed in Settings and can be removed.
 - **Private tabs** use an ephemeral session that is thrown away when the last one closes, never store permission answers, and never run extensions.
-- Intelligent Tracking Prevention, a local-only new-tab page that makes no requests, a clear TLS error page, and *Clear browsing data*.
+- Intelligent Tracking Prevention, a local-only new-tab page that makes no requests and that websites cannot read, a clear TLS error page, and *Clear browsing data*.
 
 ### Firefox add-ons
 - **Install from AMO** with the real *Add to Firefox* button, a fallback *Install in ReedBrowser* button, or the command line.
@@ -61,7 +61,7 @@ codebase with no Chromium and no Gecko.
 
 ### Your data
 - **Bookmarks that behave.** Star with Ctrl+D, bookmarks bar with Ctrl+Shift+B, a manager with search and edit (Ctrl+Shift+O). Import from Firefox, Chrome, Chromium, Brave or an HTML export.
-- History (Ctrl+H), downloads (Ctrl+Shift+Y / Ctrl+J), all stored locally in SQLite.
+- History by day (Ctrl+H) and downloads with progress and cancel (Ctrl+J), all stored locally in SQLite.
 - **Make it yours.** Dark, light or system theme, accent colours and UI density.
 
 ---
@@ -156,7 +156,7 @@ rpmbuild -ba packaging/reedbrowser.spec
 
 - Profile, database and extensions: `~/.local/share/reedbrowser/`
 - WebKit cache: `~/.cache/reedbrowser/`
-- Downloads: the XDG Downloads folder (changeable in Settings)
+- Downloads: the XDG Downloads folder
 
 ---
 
@@ -172,7 +172,7 @@ rpmbuild -ba packaging/reedbrowser.spec
 | Ctrl+L / Alt+D | Focus address bar |
 | Ctrl+R / F5 | Reload |
 | Ctrl+Shift+R / Ctrl+F5 | Reload, bypassing the cache |
-| Alt+Left / Alt+Right / Alt+Home | Back / forward / home |
+| Alt+Left / Alt+Right / Alt+Home | Back / forward / new-tab page |
 | Ctrl+D | Bookmark this page |
 | Ctrl+Shift+B / Ctrl+Shift+O | Bookmarks bar / bookmark manager |
 | Ctrl+H | History |
@@ -183,6 +183,7 @@ rpmbuild -ba packaging/reedbrowser.spec
 | Ctrl++ / Ctrl+- / Ctrl+0 | Zoom in / out / reset (remembered per site) |
 | Ctrl+M | Mute tab |
 | Ctrl+P / Ctrl+U | Print / view source |
+| Ctrl+Q | Quit |
 | F11 | Full screen |
 | F12 / Ctrl+Shift+I | Web Inspector |
 | Esc | Stop loading, close the find bar or suggestions |
@@ -250,7 +251,9 @@ compatibility.*
 
 Bug reports, ideas and pull requests are welcome. Build with `./build.sh`, make
 sure `ctest --test-dir build` passes, and for extension work run the test
-add-ons in `tests/extension-mv3/` and `tests/extension-apis/`. Keep new code
+add-ons in `tests/extension-mv3/` and `tests/extension-apis/`. After changes to
+tabs, navigation or blocking, run `tools/test-browser.py build/reedbrowser` (needs
+Xvfb, dbus-daemon and libXtst; it uses a throwaway profile). Keep new code
 AGPL-3.0 compatible.
 
 ## Bugs and support
@@ -261,9 +264,9 @@ AGPL-3.0 compatible.
 
 ## Project status
 
-ReedBrowser is in **active early development (0.7.0)**. It compiles cleanly and
-has been run and driven end to end on Ubuntu 24.04 with WebKitGTK 2.52, and
-`ctest` passes. It has **not** yet been built on Fedora 45 or tested with real
+ReedBrowser is in **active early development (0.7.0)**. It builds
+and runs on Fedora 45, and `ctest` passes there; earlier versions were driven end
+to end on Ubuntu 24.04 with WebKitGTK 2.52. It has **not** been tested with real
 GPU video. The engineering audits (0.7.0: a filter-list bug that hid every
 paragraph on the web, an extension-iframe event leak, and more) are in
 [AUDIT.md](AUDIT.md). Exactly what was and wasn't tested is in

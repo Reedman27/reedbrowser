@@ -1,3 +1,23 @@
+# Build status — after 0.7.0 (2026-12-22)
+
+Built and run on the target laptop: **Fedora 45**, a clean checkout with `JOBS=2 ./build.sh`, no compiler warnings.
+
+- `ctest`: 8/8. New: `store`, `extension-install`. The JavaScript syntax check now reports "skipped" without Node.js
+  instead of passing.
+- `tools/test-browser.py build/reedbrowser`: 15/15, twice. It drives the real browser with key presses on its own X
+  server and a throwaway profile. Not part of the default `ctest` run; configure with `-DREED_UI_TESTS=ON`.
+- Looked at by hand under Xvfb with openbox and no compositor: certificate warning, failed page, downloads and cancel,
+  history, menus, private tab, permission question, `mailto:` link, changing the theme with unopened tabs, switching blocking off in
+  a private tab (nothing is stored), tabs on the left and on top.
+- `rpmbuild -bb packaging/reedbrowser.spec` succeeds (built, not installed).
+
+## Not verified
+
+- The page shown after a **crash** of a web process, and the crash handling of background tabs.
+- A real Window Maker session (openbox was used), GPU rendering, video, DRM.
+- Real add-ons since these changes (uBlock Origin, Proton Pass, Bitwarden, Dark Reader); only the small test add-on.
+- The new tests in CI.
+
 # Build status — 0.7.0
 
 ## Verified in this release

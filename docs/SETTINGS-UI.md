@@ -1,23 +1,17 @@
 # ReedBrowser settings
 
-Open the application menu at the right end of the navigation toolbar and choose **Settings & extensions**.
+Open **Settings** from the menu at the right end of the toolbar, or press Ctrl+,.
 
-## Appearance
+- **General:** search engine, whether the tabs from last time are reopened, where downloads are saved (shown, not
+  changeable yet), and the keyboard shortcuts.
+- **Appearance:** theme (system, light, dark), accent colour (presets or a HEX value such as `#8b5cf6`), toolbar density,
+  toolbar text size (80% to 140%) and tab placement (left, top, right, bottom).
+- **Extensions:** installed add-ons, and installing one from an addons.mozilla.org address or a local XPI/ZIP file.
+  Extensions are active at once; reload open pages to apply their content scripts. Which APIs work is listed in
+  [EXTENSIONS.md](EXTENSIONS.md); installing an add-on does not mean that all of it works.
+- **Privacy:** filter lists and your own filters, sites with blocking switched off, remembered site permissions, and
+  *Clear browsing data*.
+- **About:** version numbers.
 
-- Theme: System default, Light, or Dark. The choice is saved between launches.
-- Accent color: choose from ten presets or enter any six-digit HEX color (for example `#8b5cf6`). The accent is used by browser controls and the new-tab page.
-- Interface density: Compact, Comfortable, or Spacious toolbar spacing.
-- UI text size: scale browser toolbar text from 80% to 140%.
-- Tab placement: Left, Top, Right, or Bottom.
-
-Preferences are stored in `~/.local/share/reedbrowser/preferences.ini`.
-
-## Extensions
-
-View installed extensions, install an add-on from a Firefox Add-ons (AMO) page URL or a local XPI/ZIP path, and remove an installed extension by name or ID. Extension installation has an explicit confirmation step. Extensions load after restarting ReedBrowser. Firefox extension API compatibility is incomplete; installation does not guarantee that uBlock Origin, Proton Pass, or another Firefox extension will function correctly.
-
-## Privacy and About
-
-The Privacy page is currently an informational placeholder; per-site permissions and advanced privacy controls are not yet implemented. About identifies the browser and rendering stack.
-
-Settings controls described above are wired to saved preferences. This is still an evolving browser, not yet a fully featured daily-driver replacement.
+Appearance, start-up and search choices are stored in `~/.local/share/reedbrowser/preferences.ini`, the rest in
+`browser.sqlite3` in the same folder.

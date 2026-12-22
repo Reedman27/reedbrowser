@@ -27,6 +27,19 @@ Every web-content process also loads `libreed-webprocess.so` (`src/webprocess/`,
 
 The application deliberately does not try to force all tabs into one renderer. Modern WebKitGTK 6.0 uses `WebKitNetworkSession` instead of the old WebKitWebContext/WebsiteDataManager networking setup. Multiple views can use the same session. WebKit's process model and cross-site process swaps remain in control.
 
+## Internal pages
+
+The new-tab page is served from `reed://newtab/`, error pages from another `reed://` address. They must never go back to
+`about:blank` or `load_html` without a base address: such a document takes over the origin of the site that opened the
+tab, which can then read it. The scheme is display-isolated, and `on_decide_policy` only lets a tab go there when the
+browser itself asked for it. Buttons on these pages are `reed://` links carrying a random per-run token.
+
+## Session
+
+`save_session()` writes all normal tabs in one SQLite transaction, one second after the last change and on
+SIGTERM. A restored tab keeps its address in `Tab::uri` with `needs_load` set; code that lists tabs must use that field,
+because the WebKit view of such a tab has no address yet.
+
 ## Memory strategy
 
 - Avoid a separate ReedBrowser process for each tab.

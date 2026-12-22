@@ -1,3 +1,33 @@
+# Daily-use pass, 2026-12-22
+
+The browser was driven with real key presses and clicks on Fedora 45 (Xvfb, openbox), first unchanged (`6350ca7`),
+then after each fix. "Test" names the automatic check; the ones marked * were seen to fail on the old build.
+
+| Area | Bug | Fix | Test |
+|------|-----|-----|------|
+| Privacy | The new-tab page was an `about:blank` document, which shares the origin of the site that opened the tab. A site could open a tab and read the bookmarks and recent history shown in it. | The page has its own origin, `reed://newtab/`. Sites cannot fetch it, embed it or send a tab there. | `test-browser.py` * |
+| Blocking | After going to another site, the first requests of the new web process could arrive before WebKit had said which tab it belongs to. They were allowed without asking the add-on, so uBlock Origin could miss them. | They wait (at most about a second) for the tab; the document itself is matched by address. | `test-browser.py` * |
+| Blocking | When WebKit's compiled filter lists could not be loaded, "0 lists" was stored as the correct result: blocking stayed off, silently, until a list changed. | The lists are compiled again. | by hand * |
+| Data loss | Any session save dropped restored tabs that had not been opened yet. | They keep their address and title. | `test-browser.py`, by hand * |
+| Data loss | The session was deleted and rewritten without a transaction, and not saved on SIGTERM (logging out). | One transaction, saved one second after changes and on SIGTERM. | `store`, `test-browser.py` * |
+| Extensions | A truncated package was installed over a working add-on. The old version was deleted before the new one was in place. | Damaged or oversized archives are refused; versions are swapped by renaming. | `extension-install` * |
+| Address bar | A page that finished loading dropped the selection made by Ctrl+L, so the new address was typed behind the old one. | The selection is kept. | `test-browser.py` * |
+| New tab | The search box said "or enter an address" but sent everything to the search engine. | Same rules as the address bar. | `test-browser.py` |
+| Private tabs | View source opened a private address in a normal tab (and showed an error). | It shows the bytes already received, in the same kind of tab. | by hand * |
+| Tabs | Clicking a restored tab neither loaded it nor updated the address bar. | `switch-page` is handled after GtkNotebook has switched. | by hand * |
+| Keyboard | Alt+Left, Alt+Right and Alt+Home moved the tab instead (GtkNotebook uses these keys); typing after Ctrl+T went nowhere. | The window takes these keys first; a new tab focuses the address bar. | `test-browser.py` * |
+| History | Pages were stored under their address instead of their title; downloads and failed pages were stored as visits. | Late titles are applied; only pages that were shown count. | `store`, by hand |
+
+Also new: pages that explain a failed load or a crash, a live downloads window, dates in the history, questions before
+clearing data or quitting during a download, `mailto:` and similar links, a tab menu, and menus without black corners
+when no compositor runs.
+
+## Known costs and limits
+
+- Leaving the new-tab page now starts a new web process, and WebKit keeps two or three old ones ready for reuse:
+  about 35 MB of private memory each, whatever the number of tabs.
+- An address that another program passes on still starts a second process for about 0.1 s (0.2 to 0.3 s before).
+
 # Maintenance check, 2026-12-21
 
 Each bug was reproduced with a small program or a ctest first; the new checks fail on the old code.
