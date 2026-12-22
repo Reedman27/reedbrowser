@@ -11,6 +11,7 @@ import ctypes, http.server, os, shutil, signal, socketserver, sqlite3, subproces
 SECRET = "MY-SECRET-BANK"
 PAGES = {
     "/one": "<title>Page one</title>one",
+    "/one2": "<title>Other site</title>other",
     "/typed": "<title>Typed</title>typed",
     # The attack: open about:blank, wait until the browser shows something private there, read it.
     "/attack": """<title>Attack</title><body onclick="w=window.open('about:blank');setInterval(()=>{let t;
@@ -18,6 +19,17 @@ PAGES = {
         style="height:100vh;margin:0">click""",
     "/reach": """<title>Reach</title><script>fetch('reed://newtab/').then(r=>r.text()).then(t=>fetch('/leak?'+encodeURIComponent(t)))
         .catch(()=>fetch('/fetch-blocked'));setTimeout(()=>{location='reed://newtab/'},300);setTimeout(()=>fetch('/still-here'),900)</script>""",
+}
+# A small add-on: message to the background script, storage, tabs, and blocking webRequest.
+ADDON = {
+    "manifest.json": """{"manifest_version":2,"name":"Probe","version":"1.0","browser_specific_settings":{"gecko":{"id":"probe@example.org"}},
+        "permissions":["storage","tabs","webRequest","webRequestBlocking","<all_urls>"],"background":{"scripts":["bg.js"]},
+        "content_scripts":[{"matches":["<all_urls>"],"js":["cs.js"]}]}""",
+    "bg.js": """browser.webRequest.onBeforeRequest.addListener(d=>({cancel:true}),{urls:["*://*/addon-must-block*"]},["blocking"]);
+        browser.runtime.onMessage.addListener(async m=>{await browser.storage.local.set({k:m.v});const r=await browser.storage.local.get("k");
+        const t=await browser.tabs.query({});return r.k+"-"+t.length});""",
+    "cs.js": """if(location.pathname.startsWith("/one")){browser.runtime.sendMessage({v:42}).then(r=>fetch("/addon-answer-"+r));
+        fetch("/addon-must-block-"+location.hostname).catch(()=>{}).finally(()=>fetch("/addon-block-done-"+location.hostname))}""",
 }
 requests, failures = [], 0
 
@@ -158,12 +170,20 @@ def main():
         for i in ids: db("INSERT INTO meta VALUES(?,?)", f"filters_{i}", "0")
         db("CREATE TABLE bookmarks(id INTEGER PRIMARY KEY, title TEXT NOT NULL, uri TEXT NOT NULL UNIQUE, created INTEGER NOT NULL)")
         db("INSERT INTO bookmarks(title,uri,created) VALUES(?,?,1)", SECRET, "https://bank.example/")
+        os.makedirs(f"{home}/probe")
+        for name, text in ADDON.items():
+            with open(f"{home}/probe/{name}", "w") as f: f.write(text)
+        subprocess.run([binary, "--install-extension", f"{home}/probe", "--yes"], env=env, check=True, capture_output=True, timeout=30)
         kb = Keyboard(display)
         go = lambda path: (kb.key("ctrl+l"), kb.type(base + path), kb.key("Return"))
         seen = lambda path: lambda: any(q.startswith(path) for q in requests)
 
         browser = start()
         go("/one"); check(wait(seen("/one")), "opens a typed address")
+        check(wait(seen("/addon-answer-42-1")), "an add-on can use messages, storage and tabs")
+        check(wait(seen("/addon-block-done-127")) and not seen("/addon-must-block")(), "an add-on can block a request on the first page")
+        kb.key("ctrl+l"); kb.type(f"localhost:{server.server_port}/one2"); kb.key("Return")  # another site: a new web process
+        check(wait(seen("/addon-block-done-localhost")) and not seen("/addon-must-block-localhost")(), "... and right after switching to another site")
         go("/late"); time.sleep(0.4); kb.key("ctrl+l"); time.sleep(1.6)  # the page arrives while the address is selected
         kb.type(base + "/after"); kb.key("Return")
         check(wait(seen("/after"), 4), "a page that finishes loading does not disturb the selected address")

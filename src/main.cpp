@@ -2598,7 +2598,7 @@ static void show_extension_manager(Browser *b) {
     gtk_widget_set_margin_start(root, 16); gtk_widget_set_margin_end(root, 16); gtk_widget_set_margin_top(root, 16); gtk_widget_set_margin_bottom(root, 16);
     GtkWidget *list = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
     GtkWidget *scroll = gtk_scrolled_window_new(); gtk_widget_set_vexpand(scroll, TRUE); gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), list);
-    GtkWidget *hint = gtk_label_new("Find extensions at addons.mozilla.org. uBlock Origin Lite (MV3) and Proton Pass are the supported targets.");
+    GtkWidget *hint = gtk_label_new("Find extensions at addons.mozilla.org. Support is incomplete: docs/EXTENSIONS.md lists what works.");
     gtk_label_set_wrap(GTK_LABEL(hint), TRUE); gtk_widget_set_halign(hint, GTK_ALIGN_START); gtk_widget_add_css_class(hint, "dim-label");
     GtkWidget *browse = gtk_button_new_with_label("Browse Firefox Add-ons"); gtk_widget_set_halign(browse, GTK_ALIGN_START);
     g_signal_connect_data(browse, "clicked", G_CALLBACK(+[](GtkButton *, gpointer d) { create_tab(static_cast<Browser *>(d), false, "https://addons.mozilla.org/", false); }), b, nullptr, GConnectFlags(0));

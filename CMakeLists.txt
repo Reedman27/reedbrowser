@@ -62,6 +62,7 @@ if(BUILD_TESTING)
   target_include_directories(test-store PRIVATE src)
   target_link_libraries(test-store PRIVATE PkgConfig::GTK4 SQLite::SQLite3)
   add_test(NAME store COMMAND test-store)
+  add_test(NAME extension-install COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tools/test-install.py $<TARGET_FILE:reedbrowser>)
   # Drives the real browser on a private X server. Off by default: it takes 30 seconds and depends on timing.
   option(REED_UI_TESTS "Also run tools/test-browser.py (needs Xvfb, dbus-daemon and libXtst)" OFF)
   if(REED_UI_TESTS)

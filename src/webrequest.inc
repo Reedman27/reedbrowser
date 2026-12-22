@@ -93,7 +93,7 @@ void ExtensionManager::Impl::wr_broadcast() {
         webkit_web_context_get_default(), webkit_user_message_new("reed-wr-filters", g_variant_new_string(wr_filters_json().c_str())));
 }
 
-void ExtensionManager::Impl::wr_handle(GOutputStream *out, const std::string &line) {
+void ExtensionManager::Impl::wr_handle(GOutputStream *out, const std::string &line, int attempt) {
     Json req = parse(line);
     JsonObject *o = req.obj();
     if (!o) return;
@@ -109,7 +109,31 @@ void ExtensionManager::Impl::wr_handle(GOutputStream *out, const std::string &li
     int tab = -1;
     guint64 page = member(o, "page") ? static_cast<guint64>(json_node_get_int(member(o, "page"))) : 0;
     if (debug) g_message("[webRequest] #%" G_GINT64_FORMAT " page %" G_GUINT64_FORMAT " asks about %s", seq, page, str_of(o, "url").c_str());
-    if (!view_for_page(page, &tab)) { if (debug) g_message("[webRequest]   not a tab: allowed"); reply(""); return; }  // private tab or not a tab: extensions never see it
+    if (!view_for_page(page, &tab)) {
+        // Going to another site starts a new web process, and its first requests can overtake WebKit's message that
+        // says which tab the process now belongs to. Allowing those would let them slip past every blocker.
+        const std::string wanted_url = str_of(o, "url");
+        const bool document = str_of(o, "dest") == "document";
+        bool is_private = false;
+        for (WebKitWebView *v : private_views)
+            is_private |= webkit_web_view_get_page_id(v) == page || (document && wanted_url == (webkit_web_view_get_uri(v) ? webkit_web_view_get_uri(v) : ""));
+        if (!is_private && document) {  // cannot wait: the tab switches only after this request. Match the address instead.
+            int matches = 0;
+            for (auto &[v, info] : views)
+                if (webkit_web_view_is_loading(v) && wanted_url == (webkit_web_view_get_uri(v) ? webkit_web_view_get_uri(v) : "")) { tab = info.tab_id; ++matches; }
+            if (matches != 1) tab = -1;
+        } else if (!is_private && attempt < 60) {  // at most about a second
+            struct Retry { Impl *d; GOutputStream *out; std::string line; int attempt; };
+            g_timeout_add(16, +[](gpointer p) -> gboolean {
+                std::unique_ptr<Retry> r(static_cast<Retry *>(p));
+                r->d->wr_handle(r->out, r->line, r->attempt);
+                g_object_unref(r->out);
+                return G_SOURCE_REMOVE;
+            }, new Retry{this, out, line, attempt + 1});  // takes over the reference that `reply` would have dropped
+            return;
+        }
+        if (tab < 0) { if (debug) g_message("[webRequest]   not a tab: allowed"); reply(""); return; }  // extensions never see it
+    }
 
     std::string url = str_of(o, "url"), doc = str_of(o, "doc"), method = str_of(o, "method", "GET"), dest = str_of(o, "dest"), mode;
     std::string headers = "[";

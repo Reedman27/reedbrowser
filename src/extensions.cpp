@@ -240,6 +240,7 @@ struct ExtensionManager::Impl {
     void activate(Ext &e);  // (re)start an enabled extension, including in already-open tabs
     std::map<WebKitWebView *, ViewInfo> views;
     std::map<int, WebKitWebView *> tab_views;
+    std::set<WebKitWebView *> private_views;  // never shown to extensions; known only to answer their requests at once
     bool scheme_registered = false;
     std::map<std::string, PortRec> ports;
     WebKitUserContentFilterStore *filter_store = nullptr;
@@ -263,7 +264,7 @@ struct ExtensionManager::Impl {
     WebKitWebView *view_for_page(guint64 page_id, int *tab_id);
     std::string wr_filters_json() const;
     void wr_broadcast();
-    void wr_handle(GOutputStream *out, const std::string &line);
+    void wr_handle(GOutputStream *out, const std::string &line, int attempt = 0);
     std::function<void(const std::string &)> on_open_popup;
     struct DownloadRec { guint64 id; std::string uuid, url, filename, state = "in_progress"; WebKitDownload *dl = nullptr; };
     std::vector<DownloadRec> downloads;
@@ -2358,7 +2359,7 @@ void ExtensionManager::Impl::activate(Ext &e) {
 }
 
 void ExtensionManager::attach_view(WebKitWebView *view, WebKitUserContentManager *ucm, int tab_id, bool is_private) {
-    if (is_private) return;  // like Firefox, extensions do not run in private windows by default
+    if (is_private) { d_->private_views.insert(view); return; }  // like Firefox, extensions do not run in private windows by default
     Impl::ViewInfo info{ucm, tab_id, {}, {}};
     for (auto &up : d_->exts) d_->attach_ext(*up, view, info);
     for (auto &up : d_->exts) if (up->enabled && up->dnr_filter) webkit_user_content_manager_add_filter(ucm, up->dnr_filter);
@@ -2373,6 +2374,7 @@ void ExtensionManager::attach_view(WebKitWebView *view, WebKitUserContentManager
 }
 
 void ExtensionManager::detach_view(WebKitWebView *view) {
+    d_->private_views.erase(view);
     auto it = d_->views.find(view);
     if (it == d_->views.end()) return;
     d_->tab_views.erase(it->second.tab_id);
