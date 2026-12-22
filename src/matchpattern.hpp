@@ -25,9 +25,12 @@ inline bool glob(const char *p, const char *s) {  // '*' matches any run of char
 }
 
 inline bool matches(const std::string &pattern, const std::string &url) {
-    GUri *u = g_uri_parse(url.c_str(), G_URI_FLAGS_NONE, nullptr);
+    // Relaxed: sites do use URLs with a bare "%", which strict parsing rejects (no access, no blocking).
+    // Encoded: patterns are matched against the path and query as they appear in the URL.
+    GUri *u = g_uri_parse(url.c_str(), static_cast<GUriFlags>(G_URI_FLAGS_PARSE_RELAXED | G_URI_FLAGS_ENCODED_PATH | G_URI_FLAGS_ENCODED_QUERY), nullptr);
     if (!u) return false;
-    std::string scheme = g_uri_get_scheme(u) ? g_ascii_strdown(g_uri_get_scheme(u), -1) : "";
+    std::string scheme = g_uri_get_scheme(u) ? g_uri_get_scheme(u) : "";
+    for (auto &c : scheme) c = static_cast<char>(g_ascii_tolower(c));
     std::string host = g_uri_get_host(u) ? g_uri_get_host(u) : "";
     for (auto &c : host) c = static_cast<char>(g_ascii_tolower(c));
     std::string path = g_uri_get_path(u) ? g_uri_get_path(u) : "";

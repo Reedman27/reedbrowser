@@ -18,6 +18,8 @@ int main() {
     expect_eq(normalize_input("localhost:8080"), "http://localhost:8080", "localhost with port is http");
     expect_eq(normalize_input("192.168.1.1"), "http://192.168.1.1", "private IP is http");
     expect_eq(normalize_input("8.8.8.8"), "http://8.8.8.8", "IPv4 literal");
+    expect_eq(normalize_input("172.16.0.9:81"), "http://172.16.0.9:81", "private IP with port is http");
+    expect_eq(normalize_input("10.example.com"), "https://10.example.com", "a host that only starts like a private IP gets https");
     expect_eq(normalize_input("printer.local"), "http://printer.local", "mDNS host is http");
     expect_eq(normalize_input("https://example.com"), "https://example.com", "explicit URL unchanged");
     expect_eq(normalize_input("about:blank"), "about:blank", "about: unchanged");
@@ -49,6 +51,11 @@ int main() {
     expect(!matches("https://example.org/*", "http://example.org/"), "scheme must match");
     expect(matches("file:///home/*", "file:///home/user/a.txt"), "file pattern");
     expect(!matches("https://example.org", "https://example.org/"), "pattern without a path is invalid");
+
+    expect(matches("*://example.org/*", "https://example.org/100%"), "URL with a bare percent sign");
+    expect(matches("*://example.org/*", "https://example.org/x?q=%zz"), "query with a bad escape");
+    expect(matches("https://example.org/a%20b", "https://example.org/a%20b"), "escapes are compared as written");
+    expect(matches("https://example.org/*", "HTTPS://EXAMPLE.org/"), "scheme and host ignore case");
 
     using matchpattern::covers;
     expect(covers("https://*/*", "https://account.proton.me/*"), "covers: wildcard host");

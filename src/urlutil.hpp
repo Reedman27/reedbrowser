@@ -54,22 +54,23 @@ inline std::string search_url(const std::string &engine_id, const std::string &t
 
 inline bool starts_with(const std::string &s, const char *prefix) { return s.rfind(prefix, 0) == 0; }
 
+inline bool is_ipv4(const std::string &host) {
+    int dots = 0;
+    for (char c : host) { if (c == '.') ++dots; else if (c < '0' || c > '9') return false; }
+    return dots == 3;
+}
+
 inline bool is_local_host(const std::string &host) {
     if (host == "localhost" || host == "[::1]") return true;
     if (host.size() > 6 && host.compare(host.size() - 6, 6, ".local") == 0) return true;
     if (host.size() > 9 && host.compare(host.size() - 9, 9, ".internal") == 0) return true;
+    if (!is_ipv4(host)) return false;  // "10.example.com" is an ordinary site, not a private address
     if (starts_with(host, "127.") || starts_with(host, "10.") || starts_with(host, "192.168.")) return true;
     if (starts_with(host, "172.")) {  // 172.16.0.0/12
         int second = std::atoi(host.c_str() + 4);
         return second >= 16 && second <= 31;
     }
     return false;
-}
-
-inline bool is_ipv4(const std::string &host) {
-    int dots = 0;
-    for (char c : host) { if (c == '.') ++dots; else if (c < '0' || c > '9') return false; }
-    return dots == 3;
 }
 
 // Turn what the user typed into a URL: explicit URLs pass through, hosts get https:// (http:// for

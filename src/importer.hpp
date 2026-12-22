@@ -89,8 +89,11 @@ inline std::vector<Bookmark> parse_firefox(const std::string &places, std::strin
     std::vector<Bookmark> out;
     // Firefox keeps the DB locked (WAL) while running: work on a private copy.
     std::error_code ec;
-    fs::path tmp = fs::temp_directory_path(ec) / ("reed-import-" + std::to_string(g_get_monotonic_time()));
-    fs::create_directories(tmp, ec);
+    // It holds the whole browsing history, so the folder must be ours alone (mkdtemp, mode 0700).
+    gchar *made = g_dir_make_tmp("reed-import-XXXXXX", nullptr);
+    if (!made) { if (err) *err = "could not create a temporary folder"; return out; }
+    fs::path tmp = made;
+    g_free(made);
     fs::path copy = tmp / "places.sqlite";
     fs::copy_file(places, copy, fs::copy_options::overwrite_existing, ec);
     if (ec) { if (err) *err = "could not read " + places + ": " + ec.message(); fs::remove_all(tmp, ec); return out; }
@@ -146,9 +149,20 @@ inline std::vector<Bookmark> parse_firefox(const std::string &places, std::strin
         for (auto &p : parts) { if (!r.empty()) r += " / "; r += p; }
         return r;
     };
+    // Firefox stores each tag as a folder holding an untitled copy of the bookmark: skip those copies.
+    auto is_tag_entry = [&](long long id) {
+        for (int guard = 0; id && guard < 64; ++guard) {
+            auto it = nodes.find(id);
+            if (it == nodes.end()) return false;
+            if (it->second.guid == "tags________") return true;
+            id = it->second.parent;
+        }
+        return false;
+    };
     for (long long id : order) {
         const Node &n = nodes[id];
         if (n.type != 1 || !importable_uri(n.url)) continue;  // 1 = bookmark (2 = folder, 3 = separator)
+        if (is_tag_entry(n.parent)) continue;
         out.push_back({0, n.title, n.url, folder_path(n.parent)});
     }
     return out;
@@ -156,7 +170,8 @@ inline std::vector<Bookmark> parse_firefox(const std::string &places, std::strin
 
 // ---------------------------------------------------------------- HTML (Netscape bookmark file)
 inline std::string decode_entities(std::string s) {
-    static const std::pair<const char *, const char *> map[] = {{"&amp;", "&"}, {"&lt;", "<"}, {"&gt;", ">"}, {"&quot;", "\""}, {"&#39;", "'"}, {"&#x27;", "'"}, {"&apos;", "'"}};
+    static const std::pair<const char *, const char *> map[] = {{"&lt;", "<"}, {"&gt;", ">"}, {"&quot;", "\""}, {"&#39;", "'"}, {"&#x27;", "'"}, {"&apos;", "'"},
+                                                              {"&amp;", "&"}};  // last, so "&amp;lt;" becomes "&lt;" and not "<"
     for (auto &m : map) {
         size_t pos = 0; std::string from = m.first, to = m.second;
         while ((pos = s.find(from, pos)) != std::string::npos) { s.replace(pos, from.size(), to); pos += to.size(); }

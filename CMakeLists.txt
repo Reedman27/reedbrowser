@@ -59,7 +59,10 @@ if(BUILD_TESTING)
   target_link_libraries(test-urlutil PRIVATE PkgConfig::WEBKIT)
   add_test(NAME url-and-match-patterns COMMAND test-urlutil)
   add_test(NAME extension-api-js-syntax COMMAND sh -c "command -v node >/dev/null || exit 0; { echo '(function(__cfg){'; cat '${CMAKE_CURRENT_SOURCE_DIR}/src/ext/api.js'; echo '})({})'; } > '${CMAKE_CURRENT_BINARY_DIR}/api-check.js' && node --check '${CMAKE_CURRENT_BINARY_DIR}/api-check.js'")
-  # tools/test-importer.cpp needs sample Chromium/Firefox/HTML bookmark files passed as argv[1]; not registered yet.
+  add_executable(test-importer tools/test-importer.cpp)  # makes its own sample files; or pass a folder with real ones
+  target_include_directories(test-importer PRIVATE src)
+  target_link_libraries(test-importer PRIVATE PkgConfig::JSONGLIB SQLite::SQLite3)
+  add_test(NAME bookmark-import COMMAND test-importer)
 endif()
 
 install(TARGETS reedbrowser RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})

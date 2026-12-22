@@ -1,3 +1,18 @@
+# Maintenance check, 2026-12-21
+
+Each bug was reproduced with a small program or a ctest first; the new checks fail on the old code.
+
+| Area | Bug | Fix |
+|------|-----|-----|
+| Extensions | Match patterns never matched a URL with a bare `%` (`/100%`, `?q=%zz`): content scripts, host access and `webRequest` listeners, including blocking ones, skipped such pages. Patterns containing `%20` never matched either. | Relaxed parsing; path and query are compared as written. |
+| Extensions | Every match-pattern check leaked the lower-cased scheme (about 32 bytes per pattern and URL). | Lower-cased in place. |
+| Address bar | Names that only start like a private address (`10.example.com`) were opened over plain `http`. | Only real IPv4 literals count as private. |
+| Import | Tagged Firefox bookmarks were imported from the tag folder: no title, filed under "tags". | The tag copies are skipped. |
+| Import | The copy of Firefox's `places.sqlite` (the whole history) sat in a predictable `/tmp` folder that other users could read or create first. | `g_dir_make_tmp`: random name, mode 0700. |
+| Import | `&amp;lt;` in an HTML export was decoded twice. | `&amp;` is decoded last. |
+
+`tools/test-importer.cpp` now makes its own sample files and runs in ctest.
+
 # 0.7.0 audit
 
 Done while porting uBlock Origin, Proton Pass, Bitwarden and Dark Reader. Each bug was reproduced first, then
