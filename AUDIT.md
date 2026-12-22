@@ -25,7 +25,8 @@ when no compositor runs.
 ## Known costs and limits
 
 - Leaving the new-tab page now starts a new web process, and WebKit keeps two or three old ones ready for reuse:
-  about 35 MB of private memory each, whatever the number of tabs.
+  about 35 to 45 MB of private memory each. Measured with five small pages, whole process tree, after 20 s idle (PSS + swap,
+  two runs): 616 and 703 MB, against 487 and 517 MB before. Not explained in full; worth reducing on a 5 to 6 GB laptop.
 - An address that another program passes on still starts a second process for about 0.1 s (0.2 to 0.3 s before).
 
 # Maintenance check, 2026-12-21
