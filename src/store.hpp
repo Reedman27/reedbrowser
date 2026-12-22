@@ -25,6 +25,10 @@ struct HistoryItem {
     int visits = 0;
 };
 
+struct SessionTab {
+    std::string uri, title;  // an empty uri is a new-tab page
+};
+
 struct DownloadRow {
     std::string name, path, state;
 };
@@ -47,6 +51,7 @@ public:
         exec("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT NOT NULL);");
         exec("CREATE TABLE IF NOT EXISTS zoom(host TEXT PRIMARY KEY, level REAL NOT NULL);");
         exec("CREATE TABLE IF NOT EXISTS session(pos INTEGER PRIMARY KEY, uri TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 0);");
+        exec("ALTER TABLE session ADD COLUMN title TEXT NOT NULL DEFAULT '';");  // fails harmlessly if present
         exec("CREATE TABLE IF NOT EXISTS site_permissions(origin TEXT NOT NULL, kind TEXT NOT NULL, allow INTEGER NOT NULL, PRIMARY KEY(origin, kind));");
         exec("CREATE INDEX IF NOT EXISTS history_uri ON history(uri);");
         exec("CREATE TABLE IF NOT EXISTS downloads(id INTEGER PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL, state TEXT NOT NULL, finished INTEGER NOT NULL);");
@@ -70,6 +75,13 @@ public:
         }
         st = prep("INSERT INTO history(title,uri,visited) VALUES(?,?,strftime('%s','now'))");
         if (st) { bind(st, 1, title.empty() ? uri : title); bind(st, 2, uri); sqlite3_step(st); }
+        sqlite3_finalize(st);
+    }
+    // The title usually arrives after the visit was recorded: put it on the newest entry for that page.
+    void update_visit_title(const std::string &uri, const std::string &title) {
+        if (title.empty()) return;
+        sqlite3_stmt *st = prep("UPDATE history SET title=?1 WHERE id=(SELECT id FROM history WHERE uri=?2 ORDER BY visited DESC, id DESC LIMIT 1) AND title<>?1");
+        if (st) { bind(st, 1, title); bind(st, 2, uri); sqlite3_step(st); }
         sqlite3_finalize(st);
     }
     std::vector<Row> history(const std::string &filter, int limit = 500) {
@@ -283,26 +295,34 @@ public:
     }
 
     // ---- session
-    void save_session(const std::vector<std::string> &uris, int active) {
-        exec("DELETE FROM session;");
-        for (size_t i = 0; i < uris.size(); ++i) {
-            sqlite3_stmt *st = prep("INSERT INTO session(pos,uri,active) VALUES(?,?,?)");
-            if (!st) continue;
+    // All or nothing: the old session is only replaced once every new row is written, so a crash or a
+    // full disk in the middle leaves the previous one intact. Returns false if nothing was changed.
+    bool save_session(const std::vector<SessionTab> &tabs, int active) {
+        if (!db_ || sqlite3_exec(db_, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr) != SQLITE_OK) return false;
+        bool ok = sqlite3_exec(db_, "DELETE FROM session;", nullptr, nullptr, nullptr) == SQLITE_OK;
+        sqlite3_stmt *st = ok ? prep("INSERT INTO session(pos,uri,active,title) VALUES(?,?,?,?)") : nullptr;
+        ok = ok && st;
+        for (size_t i = 0; ok && i < tabs.size(); ++i) {
+            sqlite3_reset(st);
             sqlite3_bind_int(st, 1, static_cast<int>(i));
-            bind(st, 2, uris[i]);
+            bind(st, 2, tabs[i].uri);
             sqlite3_bind_int(st, 3, static_cast<int>(i) == active ? 1 : 0);
-            sqlite3_step(st);
-            sqlite3_finalize(st);
+            bind(st, 4, tabs[i].title);
+            ok = sqlite3_step(st) == SQLITE_DONE;
         }
+        sqlite3_finalize(st);
+        ok = ok && sqlite3_exec(db_, "COMMIT;", nullptr, nullptr, nullptr) == SQLITE_OK;
+        if (!ok) exec("ROLLBACK;");
+        return ok;
     }
-    std::vector<std::string> load_session(int *active) {
-        std::vector<std::string> out;
+    std::vector<SessionTab> load_session(int *active) {
+        std::vector<SessionTab> out;
         *active = 0;
-        sqlite3_stmt *st = prep("SELECT uri,active FROM session ORDER BY pos");
+        sqlite3_stmt *st = prep("SELECT uri,active,title FROM session ORDER BY pos");
         if (!st) return out;
         while (sqlite3_step(st) == SQLITE_ROW) {
             if (sqlite3_column_int(st, 1)) *active = static_cast<int>(out.size());
-            out.push_back(text(st, 0));
+            out.push_back({text(st, 0), text(st, 2)});
         }
         sqlite3_finalize(st);
         return out;

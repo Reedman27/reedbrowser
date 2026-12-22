@@ -4,6 +4,7 @@
 // WebKit owns rendering, GPU compositing, networking and renderer isolation.
 
 #include <gtk/gtk.h>
+#include <glib-unix.h>
 #include <gdk/gdkkeysyms.h>
 #include <webkit/webkit.h>
 #include <sqlite3.h>
@@ -50,7 +51,10 @@ struct Tab {
     GTlsCertificate *tls_cert{};  // certificate of a page that failed TLS checks (for "accept the risk")
     std::string tls_host, tls_uri;
     bool private_mode{false};
-    bool needs_load{false};
+    bool needs_load{false};     // restored or opened in the background: `uri` is loaded when the tab is first shown
+    bool home_nav{false};       // load_home() was called: the next reed://newtab/ navigation is ours
+    bool error_page{false};     // showing one of our error pages, not the site at `uri`
+    std::string source_of;      // "view source" tab: the address whose source it shows
     std::string title{"New tab"};
     std::string uri;
     std::vector<WebKitUserContentFilter *> list_filters;  // ad-blocking lists currently attached to this tab
@@ -91,6 +95,9 @@ struct Browser {
     std::string cache_dir;
     std::string download_dir;
     bool shutting_down{false};
+    guint session_timer{0};            // pending schedule_save_session()
+    std::string saved_session;         // what the last save wrote, to skip identical writes
+    std::set<std::string> private_blocking_off;  // sites with blocking off in private tabs; never written to disk
     GtkWidget *manager_win{};   // bookmark manager window, if open
     GtkWidget *ext_box{};
     GtkWidget *bookmark_btn{}, *bookmark_bar{};
@@ -136,6 +143,18 @@ static std::string home_path(const char *leaf) {
     return std::string(home ? home : ".") + "/" + leaf;
 }
 
+// The new-tab page has its own address, and with it its own origin. It used to be loaded as about:blank,
+// which *inherits the origin of the page that opened the tab*: a website could window.open() a tab and
+// read the bookmarks and history shown in it.
+static const char *const kHomeUri = "reed://newtab/";
+static const char *const kErrorBase = "reed://error/";    // base address (origin) of our error pages
+static const char *const kSourceBase = "reed://source/";  // ... and of "view source" pages
+static const char *const kNoLoad = "reed://none/";        // create_tab(): leave the view empty, the caller fills it
+static bool is_home_uri(const char *uri) { return g_strcmp0(uri, kHomeUri) == 0; }
+static bool shows_home(const Tab *tab) { return !tab->needs_load && !tab->error_page && is_home_uri(webkit_web_view_get_uri(tab->view)); }
+// Addresses as extensions see them: Firefox's name for the new-tab page instead of our internal one.
+static std::string public_uri(const char *uri) { return !uri ? "" : g_str_has_prefix(uri, "reed://") ? "about:newtab" : uri; }
+
 static void set_status(Browser *b, const std::string &s) {
     if (b->status) gtk_label_set_text(GTK_LABEL(b->status), s.c_str());
 }
@@ -152,9 +171,12 @@ static void detach_lists(Tab *tab) {
     tab->list_filters.clear();
 }
 // Attach the lists unless the user turned blocking off for `host`.
+static bool blocking_off(Browser *b, const Tab *tab, const std::string &host) {
+    return b->filters->blocking_off(host) || (tab->private_mode && b->private_blocking_off.count(host));
+}
 static void apply_lists(Browser *b, Tab *tab, const std::string &host) {
     detach_lists(tab);
-    if (!b->filters || b->filters->blocking_off(host)) return;
+    if (!b->filters || blocking_off(b, tab, host)) return;
     for (auto *f : b->filters->filters()) { webkit_user_content_manager_add_filter(tab->content_manager, f); tab->list_filters.push_back(f); }
 }
 static void toggle_site_blocking(Browser *b);
@@ -197,7 +219,7 @@ static std::string link_inner(const std::string &title, const std::string &uri) 
 }
 
 static std::string homepage_html(Browser *b, bool private_mode) {
-    std::string html = R"HTML(<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>New Tab</title><style>
+    std::string html = R"HTML(<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; form-action https: http:"><title>New Tab</title><style>
 :root{color-scheme:light dark;--accent:#6ea8fe}*{box-sizing:border-box}body{margin:0;min-height:100vh;background:radial-gradient(1100px 520px at 50% -8%,#e9eefb 0%,#f5f6f8 60%);color:#20242b;font:15px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}.wrap{max-width:820px;margin:0 auto;padding:11vh 28px 60px}.logo{display:flex;align-items:center;gap:14px;margin-bottom:6px}.mark{width:46px;height:46px;border-radius:14px;background:linear-gradient(135deg,var(--reed-accent),#7c5cff);display:grid;place-items:center;color:#fff;font-weight:700;font-size:25px;box-shadow:0 8px 24px color-mix(in srgb,var(--reed-accent) 35%,transparent)}.brand{font-size:36px;font-weight:700;letter-spacing:-1.2px;margin:0}.sub{color:#747b86;margin:0 0 30px 60px;margin-top:-2px}.search{display:flex;background:#fff;border:1px solid #dce0e6;border-radius:999px;padding:15px 22px;box-shadow:0 6px 26px #1720331a;transition:border-color .15s,box-shadow .15s}.search input{border:0;outline:0;background:transparent;color:inherit;width:100%;font:inherit;font-size:16px}.section{margin-top:38px}.heading{font-size:11.5px;font-weight:700;letter-spacing:.12em;color:#747b86;margin-bottom:14px;display:flex;align-items:center}.links{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:10px}.link{display:flex;align-items:center;gap:11px;padding:11px 14px;border:1px solid #e0e3e8;border-radius:14px;background:#fff;color:inherit;text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;transition:transform .12s,border-color .12s,background .12s}.link:hover{border-color:#8b9bb6;background:#fafbfc;transform:translateY(-1px)}.link i{flex:none;width:28px;height:28px;border-radius:9px;display:grid;place-items:center;font-style:normal;font-weight:700;font-size:13px;color:#fff;background:hsl(var(--h,220) 55% 48%)}.link span{overflow:hidden;text-overflow:ellipsis}.muted{color:#858c96;font-size:13px}@media(prefers-color-scheme:dark){body{background:radial-gradient(1100px 520px at 50% -8%,#1d2230 0%,#14161b 62%);color:#e7e9ed}.search,.link{background:#1c1f26;border-color:#2d323d}.link:hover{background:#242832;border-color:#4a5262}.sub,.heading,.muted{color:#8f98a6}}</style></head><body><main class="wrap"><div class="logo"><div class="mark">R</div><h1 class="brand">ReedBrowser</h1></div><div class="sub">A quieter place to browse.</div><form class="search" action="@ACTION@" method="get"><input name="@PARAM@" autofocus placeholder="Search the web or enter an address" aria-label="Search"></form>)HTML";
     {
         const auto &eng = urlutil::engine(b->search_engine);
@@ -339,8 +361,44 @@ static gboolean on_tab_context_menu(WebKitWebView *view, WebKitContextMenu *menu
 }
 
 static void load_home(Tab *tab) {
-    std::string html = homepage_html(tab->browser, tab->private_mode);
-    webkit_web_view_load_html(tab->view, html.c_str(), nullptr);
+    tab->needs_load = false;
+    tab->home_nav = true;  // on_decide_policy only lets this navigation through when we asked for it
+    webkit_web_view_load_uri(tab->view, kHomeUri);
+}
+// Serves reed://newtab/. Other reed:// addresses are actions, which on_decide_policy handles before any load.
+static void on_reed_scheme(WebKitURISchemeRequest *req, gpointer data) {
+    Browser *b = static_cast<Browser *>(data);
+    WebKitWebView *view = webkit_uri_scheme_request_get_web_view(req);
+    for (auto &t : b->tabs) {
+        if (t->view != view || !is_home_uri(webkit_uri_scheme_request_get_uri(req))) continue;
+        std::string html = homepage_html(b, t->private_mode);
+        GBytes *bytes = g_bytes_new(html.data(), html.size());
+        GInputStream *in = g_memory_input_stream_new_from_bytes(bytes);
+        webkit_uri_scheme_request_finish(req, in, static_cast<gint64>(html.size()), "text/html");
+        g_object_unref(in);
+        g_bytes_unref(bytes);
+        return;
+    }
+    GError *e = g_error_new_literal(G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "No such page");
+    webkit_uri_scheme_request_finish_error(req, e);
+    g_error_free(e);
+}
+// A page of our own (errors, warnings). Its origin is reed://error, so no website can read or script it.
+static std::string message_page(Browser *b, const std::string &title, const std::string &body_html) {
+    std::string scheme = b->theme == "dark" ? "dark" : b->theme == "light" ? "light" : "light dark";
+    return "<!doctype html><meta charset=utf-8><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'\"><title>" +
+        html_escape(title) + "</title><style>:root{color-scheme:" + scheme + "}"
+        "body{font:15px/1.55 system-ui,sans-serif;max-width:600px;margin:14vh auto;padding:0 24px;color:light-dark(#20242b,#e7e9ed);background:light-dark(#f5f6f8,#14161b)}"
+        "h1{font-size:25px;line-height:1.25;margin:0 0 12px}code{overflow-wrap:anywhere;background:light-dark(#e6e9ee,#242832);padding:2px 6px;border-radius:6px}"
+        ".muted{color:light-dark(#5d6570,#9ba3b0)}a.btn{display:inline-block;margin:20px 12px 0 0;padding:9px 16px;border-radius:10px;text-decoration:none;color:inherit;border:1px solid light-dark(#ccd1d9,#3a404c)}"
+        "a.main{background:" + b->accent + ";border-color:transparent;color:#fff}</style><h1>" + html_escape(title) + "</h1>" + body_html;
+}
+static std::string page_button(Browser *b, const char *action, const char *label, bool main) {
+    return std::string("<a class='btn") + (main ? " main" : "") + "' href='reed://" + action + "?t=" + b->home_token + "'>" + label + "</a>";
+}
+static void show_message_page(Tab *tab, const std::string &html, const std::string &for_uri) {
+    tab->error_page = true;
+    webkit_web_view_load_alternate_html(tab->view, html.c_str(), for_uri.c_str(), kErrorBase);
 }
 
 static void update_tab_label(Tab *tab) {
@@ -354,10 +412,11 @@ static void update_tab_label(Tab *tab) {
 static void update_chrome(Browser *b, Tab *tab) {
     if (!tab) return;
     const char *uri = webkit_web_view_get_uri(tab->view);
-    // The local new-tab page is loaded via load_html() so WebKit reports about:blank; show an empty bar.
+    std::string shown = !tab->source_of.empty() ? "view-source:" + tab->source_of : tab->needs_load ? tab->uri : uri ? uri : "";
+    if (shown == "about:blank" || is_home_uri(shown.c_str())) shown.clear();
     if (!b->address_dirty) {
         b->suggest_lock = true;
-        gtk_editable_set_text(GTK_EDITABLE(b->address), (uri && g_strcmp0(uri, "about:blank") != 0) ? uri : "");
+        gtk_editable_set_text(GTK_EDITABLE(b->address), shown.c_str());
         b->suggest_lock = false;
     }
     {   // padlock: verified HTTPS, warning for HTTPS with errors (user accepted) or plain HTTP
@@ -385,8 +444,9 @@ static void update_chrome(Browser *b, Tab *tab) {
 }
 
 static void save_session(Browser *b) {
-    if (!b || !b->notebook) return;
-    std::vector<std::string> uris;
+    if (!b || !b->notebook || b->shutting_down) return;
+    if (b->session_timer) { g_source_remove(b->session_timer); b->session_timer = 0; }
+    std::vector<SessionTab> session;
     int active = 0;
     int current = gtk_notebook_get_current_page(GTK_NOTEBOOK(b->notebook));
     for (int i = 0; i < gtk_notebook_get_n_pages(GTK_NOTEBOOK(b->notebook)); ++i) {
@@ -394,15 +454,29 @@ static void save_session(Browser *b) {
         for (auto &tab : b->tabs) {
             if (GTK_WIDGET(tab->view) == page && !tab->private_mode) {
                 const char *uri = webkit_web_view_get_uri(tab->view);
-                std::string value = uri && *uri ? uri : tab->uri;
-                if (value.empty() || starts_with(value, "file:") || starts_with(value, "about:")) value = "";
-                uris.push_back(value);
-                if (i == current) active = static_cast<int>(uris.size()) - 1;
+                std::string value = !tab->needs_load && uri && *uri ? uri : tab->uri;
+                if (!tab->source_of.empty()) break;  // nothing to load again
+                if (starts_with(value, "about:") || starts_with(value, "reed:")) value.clear();
+                session.push_back({value, value.empty() ? "" : tab->title});
+                if (i == current) active = static_cast<int>(session.size()) - 1;
                 break;
             }
         }
     }
-    b->store.save_session(uris, active);
+    std::string key = std::to_string(active);
+    for (auto &t : session) key += "\n" + t.uri + "\t" + t.title;
+    if (key != b->saved_session && b->store.save_session(session, active)) b->saved_session = key;
+}
+// Save soon. Called whenever tabs change, so a crash, a power cut or logging out (X11 just drops the
+// connection) costs at most the last second instead of everything since a tab was last closed.
+static void schedule_save_session(Browser *b) {
+    if (b->session_timer || b->shutting_down) return;
+    b->session_timer = g_timeout_add(1000, +[](gpointer p) -> gboolean {
+        auto *br = static_cast<Browser *>(p);
+        br->session_timer = 0;
+        save_session(br);
+        return G_SOURCE_REMOVE;
+    }, b);
 }
 
 static std::string safe_filename(const char *name) {
@@ -496,12 +570,19 @@ static void on_filter_compiled(GObject *source, GAsyncResult *result, gpointer d
     }
     for (auto &tab : b->tabs)
         webkit_user_content_manager_add_filter(tab->content_manager, b->content_filter);
-    set_status(b, "Privacy protection enabled (starter filter + WebKit ITP).");
 }
 
 static void start_content_filter(Browser *b) {
     std::string filter_dir = b->data_dir + "/content-filters";
     g_mkdir_with_parents(filter_dir.c_str(), 0700);
+    // WebKit writes a compiled list to "ContentRuleList-XXXXXX" and renames it when complete. Quitting in the middle
+    // leaves that file (tens of MB) behind for good. This runs before anything is compiled, so all of them are leftovers.
+    std::error_code ec;
+    for (auto &f : std::filesystem::directory_iterator(filter_dir, ec)) {
+        const std::string name = f.path().filename().string();
+        std::error_code ignored;
+        if (name.size() == 22 && starts_with(name, "ContentRuleList-")) std::filesystem::remove(f.path(), ignored);
+    }
     b->filter_store = webkit_user_content_filter_store_new(filter_dir.c_str());
     GBytes *source = g_bytes_new_static(default_filter_rules, strlen(default_filter_rules));
     webkit_user_content_filter_store_save(b->filter_store, "reedbrowser-default", source, nullptr,
@@ -547,6 +628,8 @@ static void on_title_changed(GObject *object, GParamSpec *, gpointer data) {
     const char *title = webkit_web_view_get_title(WEBKIT_WEB_VIEW(object));
     tab->title = title && *title ? title : "New tab";
     update_tab_label(tab);
+    if (!tab->private_mode && !tab->error_page && title && *title && starts_with(tab->uri, "http")) tab->browser->store.update_visit_title(tab->uri, title);
+    schedule_save_session(tab->browser);
     if (active_tab(tab->browser) == tab) update_chrome(tab->browser, tab);
     if (tab->browser->ext && !tab->private_mode) tab->browser->ext->tab_updated(tab->id, "", "", tab->title);
 }
@@ -556,6 +639,7 @@ static void on_uri_changed(GObject *object, GParamSpec *, gpointer data) {
     if (active_tab(tab->browser) == tab) update_chrome(tab->browser, tab);
     const char *uri = webkit_web_view_get_uri(WEBKIT_WEB_VIEW(object));
     tab->uri = uri ? uri : "";
+    schedule_save_session(tab->browser);
 }
 
 static void on_load_changed(WebKitWebView *view, WebKitLoadEvent event, gpointer data) {
@@ -568,7 +652,7 @@ static void on_load_changed(WebKitWebView *view, WebKitLoadEvent event, gpointer
     } else if (event == WEBKIT_LOAD_COMMITTED) {
         const char *uri = webkit_web_view_get_uri(view);
         tab->uri = uri ? uri : "";
-        if (b->ext && !tab->private_mode && uri) b->ext->tab_committed(tab->id, uri);
+        if (b->ext && !tab->private_mode && uri) b->ext->tab_committed(tab->id, public_uri(uri));
         if (uri && (starts_with(uri, "http://") || starts_with(uri, "https://"))) {
             double z = tab->private_mode ? 1.0 : b->store.zoom_for(host_of(uri));  // remembered per site
             if (std::abs(webkit_web_view_get_zoom_level(view) - z) > 0.001) webkit_web_view_set_zoom_level(view, z);
@@ -579,11 +663,11 @@ static void on_load_changed(WebKitWebView *view, WebKitLoadEvent event, gpointer
         gtk_widget_set_visible(b->progress, FALSE);
         const char *uri = webkit_web_view_get_uri(view);
         const char *title = webkit_web_view_get_title(view);
-        if (!tab->private_mode && uri && (starts_with(uri, "http://") || starts_with(uri, "https://")))
+        if (!tab->private_mode && !tab->error_page && uri && (starts_with(uri, "http://") || starts_with(uri, "https://")))
             b->store.record_visit(title ? title : uri, uri);
         tab->uri = uri ? uri : "";
         update_tab_label(tab);
-        if (b->ext && !tab->private_mode) b->ext->tab_updated(tab->id, "complete", tab->uri, "");
+        if (b->ext && !tab->private_mode) b->ext->tab_updated(tab->id, "complete", public_uri(uri), "");
         if (active_tab(b) == tab) update_chrome(b, tab);
         set_status(b, tab->private_mode ? "Private browsing" : "Ready");
     }
@@ -735,8 +819,8 @@ static void close_tab(Browser *b, Tab *tab) {
     int page = gtk_notebook_page_num(GTK_NOTEBOOK(b->notebook), GTK_WIDGET(tab->view));
     if (page < 0) return;
     if (!tab->private_mode && !b->shutting_down) {
-        const char *cu = webkit_web_view_get_uri(tab->view);
-        if (cu && (g_str_has_prefix(cu, "http://") || g_str_has_prefix(cu, "https://"))) { b->closed_uris.push_back(cu); if (b->closed_uris.size() > 25) b->closed_uris.erase(b->closed_uris.begin()); }
+        const std::string &cu = tab->uri;  // also set for restored tabs that were never shown
+        if (starts_with(cu, "http://") || starts_with(cu, "https://")) { b->closed_uris.push_back(cu); if (b->closed_uris.size() > 25) b->closed_uris.erase(b->closed_uris.begin()); }
     }
     if (b->perm_request && b->perm_bar && GPOINTER_TO_INT(g_object_get_data(G_OBJECT(b->perm_bar), "tab-id")) == tab->id) perm_finish(b, false, false);
     g_signal_handlers_disconnect_by_data(tab->view, tab);
@@ -750,7 +834,7 @@ static void close_tab(Browser *b, Tab *tab) {
     }
     bool any_private = false;
     for (const auto &other : b->tabs) any_private |= other->private_mode;
-    if (!any_private && b->private_session) { g_object_unref(b->private_session); b->private_session = nullptr; }
+    if (!any_private && b->private_session) { g_object_unref(b->private_session); b->private_session = nullptr; b->private_blocking_off.clear(); }
     if (b->tabs.empty() && !b->shutting_down) create_tab(b, false, "", false);
     save_session(b);
     update_chrome(b, active_tab(b));
@@ -844,16 +928,11 @@ static gboolean on_tls_error(WebKitWebView *view, const char *failing_uri, GTlsC
     tab->tls_cert = G_TLS_CERTIFICATE(g_object_ref(cert));
     tab->tls_host = host_of(failing_uri ? failing_uri : "");
     tab->tls_uri = failing_uri ? failing_uri : "";
-    std::string html = "<!doctype html><meta charset=utf-8><title>Warning: potential security risk</title><style>"
-        "body{font:15px/1.5 system-ui,sans-serif;max-width:640px;margin:12vh auto;padding:0 24px;color:#e7e9ed;background:#14161b}"
-        "h1{font-size:26px;color:#ff8f8f}code{background:#242832;padding:2px 6px;border-radius:6px}"
-        "a.btn{display:inline-block;margin-top:18px;padding:9px 16px;border-radius:10px;text-decoration:none}"
-        ".back{background:" + b->accent + ";color:#fff}.risk{color:#9ba3b0;margin-left:12px}</style>"
-        "<h1>&#9888; Warning: potential security risk</h1><p>ReedBrowser stopped loading <code>" + html_escape(tab->tls_host) +
-        "</code> because its secure connection could not be verified. Someone could be trying to impersonate the site or read what you send.</p><ul>" +
-        tls_errors_text(errors) + "</ul><a class='btn back' href='javascript:history.back()'>Go back (recommended)</a>"
-        "<a class='btn risk' href='reed://tls-accept?t=" + b->home_token + "'>Accept the risk and continue</a>";
-    webkit_web_view_load_alternate_html(view, html.c_str(), failing_uri, nullptr);
+    std::string html = message_page(b, "Warning: potential security risk",
+        "<p>ReedBrowser stopped loading <code>" + html_escape(tab->tls_host) + "</code> because its secure connection could not be verified. "
+        "Someone could be trying to impersonate the site or read what you send.</p><ul>" + tls_errors_text(errors) + "</ul>" +
+        page_button(b, "back", "Go back (recommended)", true) + page_button(b, "tls-accept", "Accept the risk and continue", false));
+    show_message_page(tab, html, tab->tls_uri);
     set_status(b, "Secure connection failed for " + tab->tls_host);
     return TRUE;
 }
@@ -950,6 +1029,8 @@ static WebKitWebView *create_tab(Browser *b, bool private_mode, const std::strin
     if (b->ext && !private_mode) b->ext->tab_created(tab->id);
 
     if (related) return tab->view;  // WebKit loads the popup's URL itself
+    if (uri == kNoLoad) return tab->view;
+    schedule_save_session(b);
     if (!uri.empty() && background) {
         tab->uri = uri;
         tab->needs_load = true;
@@ -1018,6 +1099,11 @@ static void setup_suggestions(Browser *b) {
     gtk_popover_set_position(GTK_POPOVER(b->suggest_pop), GTK_POS_BOTTOM);
     gtk_widget_set_halign(b->suggest_pop, GTK_ALIGN_START);
     gtk_widget_set_parent(b->suggest_pop, b->address);
+    g_signal_connect(b->address, "destroy", G_CALLBACK(+[](GtkWidget *, gpointer d) {  // a popover set by hand must be removed by hand
+        auto *br = static_cast<Browser *>(d);
+        if (br->suggest_pop) gtk_widget_unparent(br->suggest_pop);
+        br->suggest_pop = br->suggest_list = nullptr;
+    }), b);
     b->suggest_list = gtk_list_box_new();
     gtk_list_box_set_selection_mode(GTK_LIST_BOX(b->suggest_list), GTK_SELECTION_BROWSE);
     gtk_widget_set_focusable(b->suggest_list, FALSE);
@@ -1283,10 +1369,7 @@ static void set_theme(Browser *b, const std::string &theme) {
     GtkSettings *settings = gtk_settings_get_default();
     if (settings && g_object_class_find_property(G_OBJECT_GET_CLASS(settings), "gtk-application-prefer-dark-theme"))
         g_object_set(settings, "gtk-application-prefer-dark-theme", b->theme == "dark", nullptr);
-    for (auto &tab : b->tabs) {
-        const char *uri = webkit_web_view_get_uri(tab->view);
-        if (!uri || g_strcmp0(uri, "about:blank") == 0) load_home(tab.get());
-    }
+    refresh_home_tabs(b);
     save_preferences(b);
     set_status(b, b->theme == "dark" ? "Dark mode enabled." : b->theme == "light" ? "Light mode enabled." : "Following system appearance.");
 }
@@ -1563,10 +1646,9 @@ static void show_settings(Browser *b) {
 }
 // ======================================================================= bookmarks UI
 static void refresh_home_tabs(Browser *b) {
-    for (auto &tab : b->tabs) {
-        const char *uri = webkit_web_view_get_uri(tab->view);
-        if (!uri || g_strcmp0(uri, "about:blank") == 0) load_home(tab.get());
-    }
+    // Only tabs that really show the new-tab page. A restored tab that has not been opened yet has no
+    // address in WebKit either; treating "no address" as "new tab" used to replace (and lose) those tabs.
+    for (auto &tab : b->tabs) if (shows_home(tab.get())) webkit_web_view_reload(tab->view);
 }
 
 struct ManagerCtx { Browser *browser; GtkWidget *list; GtkWidget *search; GtkWidget *count; };
@@ -1998,8 +2080,15 @@ static void handle_reed_uri(Browser *b, WebKitWebView *view, const std::string &
         }
         return;
     }
-    const char *cur = webkit_web_view_get_uri(view);
-    if (cur && g_strcmp0(cur, "about:blank") != 0) return;        // only our own local page
+    Tab *tab = nullptr;
+    for (auto &t : b->tabs) if (t->view == view) tab = t.get();
+    if (!tab) return;
+    if (tab->error_page) {  // buttons on our error pages
+        if (uri == "reed://retry?t=" + b->home_token) webkit_web_view_load_uri(view, tab->uri.c_str());
+        else if (uri == "reed://back?t=" + b->home_token) { if (webkit_web_view_can_go_back(view)) webkit_web_view_go_back(view); else load_home(tab); }
+        return;
+    }
+    if (!shows_home(tab)) return;  // only our own local page
     auto q = uri.find("?t=");
     if (q == std::string::npos || uri.substr(q + 3) != b->home_token) return;
     std::string path = uri.substr(7, q - 7), action = path.substr(0, path.find('/'));
@@ -2029,7 +2118,29 @@ static gboolean on_decide_policy(WebKitWebView *view, WebKitPolicyDecision *deci
         const char *u = req ? webkit_uri_request_get_uri(req) : nullptr;
         if (!u) return FALSE;
         std::string uri = u;
-        if (uri.rfind("reed://", 0) == 0) { webkit_policy_decision_ignore(decision); handle_reed_uri(b, view, uri); return TRUE; }
+        const bool main_nav = type == WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION && webkit_navigation_action_get_frame_name(na) == nullptr;
+        if (uri.rfind("reed://", 0) == 0) {
+            // The new-tab page may load when we asked for it, or on back/forward/reload. A website cannot send a tab there.
+            WebKitNavigationType nt = webkit_navigation_action_get_navigation_type(na);
+            if (main_nav && is_home_uri(u) && (tab->home_nav || nt == WEBKIT_NAVIGATION_TYPE_BACK_FORWARD || nt == WEBKIT_NAVIGATION_TYPE_RELOAD)) {
+                tab->home_nav = tab->error_page = false;
+                webkit_policy_decision_use(decision);
+                return TRUE;
+            }
+            if (main_nav && uri == kSourceBase && !tab->source_of.empty() && nt == WEBKIT_NAVIGATION_TYPE_OTHER) {  // view_source()
+                webkit_policy_decision_use(decision);
+                return TRUE;
+            }
+            webkit_policy_decision_ignore(decision);
+            handle_reed_uri(b, view, uri);
+            return TRUE;
+        }
+        if (main_nav) {
+            tab->home_nav = tab->error_page = false;
+            // a newer choice in this tab replaces a page that is still waiting for the filter lists
+            auto &held = b->held_loads;
+            held.erase(std::remove_if(held.begin(), held.end(), [tab](const auto &h) { return h.first == tab->id; }), held.end());
+        }
         if (!b->lists_ready && b->filters && type == WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION &&
             webkit_navigation_action_get_frame_name(na) == nullptr &&
             (uri.rfind("http://", 0) == 0 || uri.rfind("https://", 0) == 0) &&
@@ -2057,7 +2168,7 @@ static gboolean on_decide_policy(WebKitWebView *view, WebKitPolicyDecision *deci
         set_site_user_agent(view, uri);
         if (type == WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION && webkit_navigation_action_get_frame_name(na) == nullptr) {
             // main-frame navigation: (de)activate the lists for the destination site before it loads
-            bool had = !tab->list_filters.empty(), want = b->filters && !b->filters->blocking_off(host_of(uri));
+            bool had = !tab->list_filters.empty(), want = b->filters && !blocking_off(b, tab, host_of(uri));
             if (had != want || (want && !had)) apply_lists(b, tab, host_of(uri));
         }
     } else if (type == WEBKIT_POLICY_DECISION_TYPE_RESPONSE && !tab->private_mode) {
@@ -2304,8 +2415,10 @@ static void toggle_site_blocking(Browser *b) {
     const char *u = webkit_web_view_get_uri(tab->view);
     std::string host = host_of(u ? u : "");
     if (host.empty()) { set_status(b, "Open a website first."); return; }
-    bool off = !b->filters->blocking_off(host);
-    b->filters->set_blocking_off(host, off);
+    bool off = !blocking_off(b, tab, host);
+    if (!tab->private_mode) b->filters->set_blocking_off(host, off);
+    else if (off) b->private_blocking_off.insert(host);  // a private tab must not leave the site's name on disk
+    else { b->private_blocking_off.erase(host); if (b->filters->blocking_off(host)) b->filters->set_blocking_off(host, false); }
     apply_lists(b, tab, host);
     webkit_web_view_reload(tab->view);
     set_status(b, off ? "Ad blocking is OFF for " + host : "Ad blocking is ON for " + host);
@@ -2416,7 +2529,25 @@ static void view_source(Browser *b) {
     Tab *t = active_tab(b);
     const char *u = t ? webkit_web_view_get_uri(t->view) : nullptr;
     if (!u || !(g_str_has_prefix(u, "http://") || g_str_has_prefix(u, "https://"))) { set_status(b, "Only website pages have a source view."); return; }
-    create_tab(b, false, (std::string("view-source:") + u).c_str(), false);
+    // Show the bytes this tab already received. Asking the server again could return something else, and
+    // from a private tab it would repeat the visit outside the private session.
+    WebKitWebResource *res = webkit_web_view_get_main_resource(t->view);
+    if (!res) { set_status(b, "The page is still loading."); return; }
+    struct SourceJob { Browser *b; bool private_mode; std::string uri; };
+    webkit_web_resource_get_data(res, nullptr, +[](GObject *src, GAsyncResult *r, gpointer p) {
+        std::unique_ptr<SourceJob> job(static_cast<SourceJob *>(p));
+        gsize len = 0;
+        guchar *data = webkit_web_resource_get_data_finish(WEBKIT_WEB_RESOURCE(src), r, &len, nullptr);
+        if (!data) { set_status(job->b, "The page source is not available."); return; }
+        char *text = g_utf8_make_valid(reinterpret_cast<const char *>(data), static_cast<gssize>(len));
+        std::string html = "<!doctype html><meta charset=utf-8><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'\"><title>Source of " +
+            html_escape(job->uri) + "</title><style>:root{color-scheme:light dark}pre{font:13px/1.5 monospace;white-space:pre-wrap;overflow-wrap:anywhere;margin:12px}</style><pre>\n" + html_escape(text) + "</pre>";
+        g_free(text);
+        g_free(data);
+        WebKitWebView *view = create_tab(job->b, job->private_mode, kNoLoad, false);
+        for (auto &tab : job->b->tabs) if (tab->view == view) tab->source_of = job->uri;
+        webkit_web_view_load_html(view, html.c_str(), kSourceBase);
+    }, new SourceJob{b, t->private_mode, u});
 }
 static void toggle_fullscreen(Browser *b) {
     if (gtk_window_is_fullscreen(GTK_WINDOW(b->window))) gtk_window_unfullscreen(GTK_WINDOW(b->window)); else gtk_window_fullscreen(GTK_WINDOW(b->window));
@@ -2587,7 +2718,9 @@ static void activate(GtkApplication *app, gpointer data) {
     gtk_widget_set_hexpand(b->notebook, TRUE);
     gtk_widget_set_vexpand(b->notebook, TRUE);
     gtk_box_append(GTK_BOX(root), b->notebook);
-    g_signal_connect(b->notebook, "switch-page", G_CALLBACK(on_switch_page), b);
+    // _after: GtkNotebook changes its current page in the signal's default handler. Connected the normal way we
+    // ran first, still saw the *old* tab, and neither showed the new tab's address nor loaded a restored tab.
+    g_signal_connect_after(b->notebook, "switch-page", G_CALLBACK(on_switch_page), b);
 
     b->find_revealer = gtk_revealer_new();
     gtk_revealer_set_transition_type(GTK_REVEALER(b->find_revealer), GTK_REVEALER_TRANSITION_TYPE_SLIDE_DOWN);
@@ -2660,10 +2793,15 @@ static void activate(GtkApplication *app, gpointer data) {
     }
 
     int restore_active = 0;
-    auto restore = b->restore_session ? b->store.load_session(&restore_active) : std::vector<std::string>{};
+    auto restore = b->restore_session ? b->store.load_session(&restore_active) : std::vector<SessionTab>{};
     if (restore.empty()) create_tab(b, false, "", false);
     else {
-        for (const auto &uri : restore) create_tab(b, false, uri, true);
+        for (const auto &saved : restore) {
+            create_tab(b, false, saved.uri, true);
+            if (saved.uri.empty() || saved.title.empty()) continue;
+            b->tabs.back()->title = saved.title;  // the page's name, although it is not loaded yet
+            update_tab_label(b->tabs.back().get());
+        }
         int count = gtk_notebook_get_n_pages(GTK_NOTEBOOK(b->notebook));
         gtk_notebook_set_current_page(GTK_NOTEBOOK(b->notebook), std::clamp(restore_active, 0, std::max(0, count - 1)));
         if (auto *restored = active_tab(b); restored && restored->needs_load) {
@@ -2676,7 +2814,9 @@ static void activate(GtkApplication *app, gpointer data) {
 }
 
 static gboolean on_close_request(GtkWindow *, gpointer data) {
-    save_session(static_cast<Browser *>(data));
+    Browser *b = static_cast<Browser *>(data);
+    save_session(b);
+    b->shutting_down = true;  // closing the window empties the tab strip; that must not be saved as the session
     return FALSE;
 }
 
@@ -2688,8 +2828,7 @@ static void on_open_files(GApplication *application, GFile **files, gint count, 
         if (uri && *uri) {
             // Reuse the tab only if it is an untouched new-tab page; never replace a restored page.
             Tab *tab = active_tab(b);
-            const char *cur = tab ? webkit_web_view_get_uri(tab->view) : nullptr;
-            if (i == 0 && tab && !tab->needs_load && (!cur || g_strcmp0(cur, "about:blank") == 0)) webkit_web_view_load_uri(tab->view, uri);
+            if (i == 0 && tab && !tab->private_mode && (tab->home_nav || shows_home(tab))) webkit_web_view_load_uri(tab->view, uri);
             else create_tab(b, false, uri, false);
         }
         g_free(uri);
@@ -3044,6 +3183,17 @@ int main(int argc, char **argv) {
     for (auto &a : fixed_args) fixed_argv.push_back(a.data());
     fixed_argv.push_back(nullptr);
 
+    // A link clicked in another program starts a second process. Find out first whether a ReedBrowser is already
+    // running and just hand the addresses over, instead of opening its database, starting a network process
+    // and reading the filter lists for nothing.
+    GtkApplication *app = gtk_application_new("org.reedbrowser.Browser", G_APPLICATION_HANDLES_OPEN);
+    browser.app = app;
+    if (g_application_register(G_APPLICATION(app), nullptr, nullptr) && g_application_get_is_remote(G_APPLICATION(app))) {
+        int status = g_application_run(G_APPLICATION(app), static_cast<int>(fixed_args.size()), fixed_argv.data());
+        g_object_unref(app);
+        return status;
+    }
+
     std::string db_path = browser.data_dir + "/browser.sqlite3";
     if (!browser.store.open(db_path)) g_warning("Could not open ReedBrowser database: %s", db_path.c_str());
 
@@ -3051,6 +3201,12 @@ int main(int argc, char **argv) {
     webkit_network_session_set_itp_enabled(browser.normal_session, TRUE);
     webkit_website_data_manager_set_favicons_enabled(webkit_network_session_get_website_data_manager(browser.normal_session), TRUE);
     connect_download_session(&browser, browser.normal_session, false);
+    {
+        WebKitWebContext *wc = webkit_web_context_get_default();
+        webkit_web_context_register_uri_scheme(wc, "reed", on_reed_scheme, &browser, nullptr);
+        // Web pages cannot link to, embed or redirect to reed:// at all.
+        webkit_security_manager_register_uri_scheme_as_display_isolated(webkit_web_context_get_security_manager(wc), "reed");
+    }
     start_content_filter(&browser);
     start_filter_lists(&browser);
 
@@ -3062,7 +3218,7 @@ int main(int argc, char **argv) {
             Tab *cur = active_tab(bp);
             for (auto &t : bp->tabs) {
                 if (t->private_mode) continue;
-                ExtensionManager::TabInfo info{t->id, t->uri, t->title, t.get() == cur};
+                ExtensionManager::TabInfo info{t->id, public_uri(t->uri.c_str()), t->title, t.get() == cur};
                 info.index = bp->notebook ? gtk_notebook_page_num(GTK_NOTEBOOK(bp->notebook), GTK_WIDGET(t->view)) : 0;
                 info.audible = webkit_web_view_is_playing_audio(t->view);
                 info.muted = webkit_web_view_get_is_muted(t->view);
@@ -3110,11 +3266,18 @@ int main(int argc, char **argv) {
         browser.ext->enable_request_hooks(module_dir);
     }
 
-    GtkApplication *app = gtk_application_new("org.reedbrowser.Browser", G_APPLICATION_HANDLES_OPEN);
-    browser.app = app;
     g_signal_connect(app, "activate", G_CALLBACK(activate), &browser);
     g_signal_connect(app, "open", G_CALLBACK(on_open_files), &browser);
     g_signal_connect(app, "shutdown", G_CALLBACK(shutdown_app), &browser);
+    // Logging out or `kill` ends the browser with a signal: leave through the normal exit, session saved.
+    for (int sig : {SIGTERM, SIGINT, SIGHUP})
+        g_unix_signal_add(sig, +[](gpointer p) -> gboolean {
+            Browser *b = static_cast<Browser *>(p);
+            save_session(b);
+            b->shutting_down = true;
+            g_application_quit(G_APPLICATION(b->app));
+            return G_SOURCE_REMOVE;
+        }, &browser);
     int status = g_application_run(G_APPLICATION(app), static_cast<int>(fixed_args.size()), fixed_argv.data());
 
     for (auto &tab : browser.tabs) {
@@ -3123,7 +3286,7 @@ int main(int argc, char **argv) {
     browser.ext.reset();
     if (browser.lists_hold_timer) g_source_remove(browser.lists_hold_timer);
     browser.filters.reset();
-    if (browser.content_filter) g_object_unref(browser.content_filter);
+    if (browser.content_filter) webkit_user_content_filter_unref(browser.content_filter);  // a boxed type, not a GObject
     if (browser.filter_store) g_object_unref(browser.filter_store);
     if (browser.private_session) g_object_unref(browser.private_session);
     if (browser.normal_session) g_object_unref(browser.normal_session);

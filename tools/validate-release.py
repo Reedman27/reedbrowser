@@ -16,7 +16,7 @@ checks["GTK4/WebKitGTK 6 API"] = '"network-session"' in source and '"user-conten
 checks["no FLTK/offscreen framebuffer architecture"] = not any(x in source for x in ("Fl_Double_Window", "GtkOffscreenWindow", "memfd_create"))
 checks["private ephemeral session"] = "webkit_network_session_new_ephemeral" in source
 checks["content filter compilation"] = "webkit_user_content_filter_store_save" in source
-checks["local homepage"] = "webkit_web_view_load_html" in source and "A quieter place to browse" in source
+checks["local homepage"] = 'register_uri_scheme(wc, "reed"' in source and "A quieter place to browse" in source
 checks["no external homepage assets"] = not re.search(r'<(?:script|img|link)[^>]+(?:src|href)=[\"\']https?://', source, re.I)
 failed = False
 for name, ok in checks.items():

@@ -58,7 +58,12 @@ if(BUILD_TESTING)
   target_include_directories(test-urlutil PRIVATE src)
   target_link_libraries(test-urlutil PRIVATE PkgConfig::WEBKIT)
   add_test(NAME url-and-match-patterns COMMAND test-urlutil)
-  add_test(NAME extension-api-js-syntax COMMAND sh -c "command -v node >/dev/null || exit 0; { echo '(function(__cfg){'; cat '${CMAKE_CURRENT_SOURCE_DIR}/src/ext/api.js'; echo '})({})'; } > '${CMAKE_CURRENT_BINARY_DIR}/api-check.js' && node --check '${CMAKE_CURRENT_BINARY_DIR}/api-check.js'")
+  add_executable(test-store tools/test-store.cpp)
+  target_include_directories(test-store PRIVATE src)
+  target_link_libraries(test-store PRIVATE PkgConfig::GTK4 SQLite::SQLite3)
+  add_test(NAME store COMMAND test-store)
+  add_test(NAME extension-api-js-syntax COMMAND sh -c "command -v node >/dev/null || exit 77; { echo '(function(__cfg){'; cat '${CMAKE_CURRENT_SOURCE_DIR}/src/ext/api.js'; echo '})({})'; } > '${CMAKE_CURRENT_BINARY_DIR}/api-check.js' && node --check '${CMAKE_CURRENT_BINARY_DIR}/api-check.js'")
+  set_tests_properties(extension-api-js-syntax PROPERTIES SKIP_RETURN_CODE 77)  # no node: skipped, not passed
   add_executable(test-importer tools/test-importer.cpp)  # makes its own sample files; or pass a folder with real ones
   target_include_directories(test-importer PRIVATE src)
   target_link_libraries(test-importer PRIVATE PkgConfig::JSONGLIB SQLite::SQLite3)
